@@ -10,6 +10,7 @@ import {
   saveDraftSession,
 } from '../../lib/draft'
 import { buildComposition } from '../../engine/arrange'
+import { formatDuration } from '../../lib/format'
 import { DEFAULT_LOOK, LOOKS, resolveLook } from '../../engine/looks'
 import {
   DEFAULT_TYPE_STYLE,
@@ -577,7 +578,7 @@ export function Studio() {
                       <span className="mono-label text-steel/70">BRIEF</span>
                       <span className="mono-meta text-steel/40">
                         {format.ratioLabel} · {String(manifest.frameCount).padStart(2, '0')}{' '}
-                        FRAMES · {manifest.duration}S
+                        FRAMES · {formatDuration(manifest.duration)}
                       </span>
                     </div>
                     <div className="px-4 py-5">
@@ -660,7 +661,7 @@ export function Studio() {
                             manifest.swaps === 1 ? 'HANDOVER' : 'HANDOVERS'
                           }`,
                         ],
-                        ['OUTPUT', `${manifest.fps} FPS / ${manifest.duration}S`],
+                        ['OUTPUT', `${manifest.fps} FPS / ${formatDuration(manifest.duration)}`],
                       ].map(([label, value]) => (
                         <div
                           key={label}

@@ -1,6 +1,7 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import { expect, test } from '@playwright/test'
+import { buildComposition } from '../src/engine/arrange.js'
 
 const CLIP = path.resolve('tests/fixtures/sample.mp4')
 const HEADLINE = 'EVERY FRAME A MEMORY'
@@ -53,7 +54,7 @@ async function upload(page, count = 1) {
     'input[type=file]',
     count === 1 ? CLIP : Array.from({ length: count }, () => CLIP),
   )
-  await expect(page.getByText(`${String(count).padStart(2, '0')}/8`)).toBeVisible()
+  await expect(page.getByText(`${String(count).padStart(2, '0')}/16`)).toBeVisible()
 }
 
 async function create(page) {
@@ -146,6 +147,9 @@ test('moves every frame freely without touching its neighbours', async ({ page }
   await openStudio(page)
   await compose(page, { clipCount: 5 })
 
+  const duration = await page.evaluate(() => window.__vyraRenderer.manifest.duration)
+  expect(duration).toBeGreaterThan(4)
+
   const first = await boxesAt(page, 2)
   const second = await boxesAt(page, 3.4)
 
@@ -192,22 +196,38 @@ test('moves every frame freely without touching its neighbours', async ({ page }
     const boxes = await boxesAt(page, t)
     return boxes.reduce((sum, frame) => sum + frame.cx, 0) / boxes.length
   }
-  const panTravel = Math.abs((await meanXu(11)) - (await meanXu(1.5)))
+  const panTravel = Math.abs((await meanXu(duration - 0.2)) - (await meanXu(1.5)))
   expect(panTravel).toBeGreaterThan(STAGE.width * 0.03)
 
   // They are scattered, not parked on one line.
   const ys = first.map((frame) => frame.cy)
   expect(Math.max(...ys) - Math.min(...ys)).toBeGreaterThan(STAGE.height * 0.12)
 
-  // And each one is on the move.
-  for (const frame of first) {
-    const later = second.find((item) => item.id === frame.id)
-    expect(later).toBeTruthy()
-    const moved = Math.hypot(later.cx - frame.cx, later.cy - frame.cy)
-    expect(moved).toBeGreaterThan(2)
-  }
+  // And each one is on the move across the take. Sum the per-step travel, so a
+  // card caught at the turn of its slow sine still counts as alive.
+  const travel = await page.evaluate(() => {
+    const renderer = window.__vyraRenderer
+    renderer.pause()
+    const prev = new Map()
+    const sums = new Map()
+    for (let t = 1; t <= 4.5; t += 0.1) {
+      for (const { segment, box } of renderer.frameBoxes(t)) {
+        const last = prev.get(segment.id)
+        if (last) {
+          sums.set(
+            segment.id,
+            (sums.get(segment.id) ?? 0) + Math.hypot(box.cx - last.x, box.cy - last.y),
+          )
+        }
+        prev.set(segment.id, { x: box.cx, y: box.cy })
+      }
+    }
+    return [...sums.values()]
+  })
+  expect(travel).toHaveLength(5)
+  for (const moved of travel) expect(moved).toBeGreaterThan(3)
 
-  const sweep = await page.evaluate(() => {
+  const sweep = await page.evaluate((duration) => {
     const renderer = window.__vyraRenderer
     renderer.pause()
     const W = renderer.width
@@ -226,7 +246,7 @@ test('moves every frame freely without touching its neighbours', async ({ page }
     let closest = Infinity
     let leftBleed = 0
     let rightBleed = 0
-    for (let t = 1; t <= 12.001; t += 0.1) {
+    for (let t = 1; t <= duration + 0.001; t += 0.1) {
       const boxes = renderer
         .frameBoxes(t)
         .map(({ segment, box }) => ({ id: segment.id, ...aabb(box) }))
@@ -258,7 +278,7 @@ test('moves every frame freely without touching its neighbours', async ({ page }
       leftBleed: Math.round(leftBleed),
       rightBleed: Math.round(rightBleed),
     }
-  })
+  }, duration)
 
   expect(sweep.violations).toEqual([])
   expect(sweep.closest).toBeGreaterThan(-0.5)
@@ -276,12 +296,14 @@ test('runs the wall past the frame without cropping a word', async ({ page }) =>
     const renderer = window.__vyraRenderer
     renderer.pause()
     const W = renderer.width
+    const duration = renderer.manifest.duration
     let filmLeft = 0
     let filmRight = W
     let cropSeen = false
+    let count = 0
     const bad = []
 
-    for (let t = 0.5; t <= 12.001; t += 0.5) {
+    for (let t = 0.5; t <= duration + 0.001; t += 0.5) {
       renderer.draw(t)
       const bounds = new Map(
         renderer.frameBoxes(t).map(({ segment, box }) => {
@@ -291,6 +313,7 @@ test('runs the wall past the frame without cropping a word', async ({ page }) =>
           return [segment.id, { l: box.cx - halfW, r: box.cx + halfW }]
         }),
       )
+      count = Math.max(count, renderer.typeGeo.length)
       for (const item of renderer.typeGeo) {
         if (item.textLeft < -0.5 || item.textRight > W + 0.5) {
           bad.push({
@@ -313,7 +336,7 @@ test('runs the wall past the frame without cropping a word', async ({ page }) =>
       filmLeft: Math.round(filmLeft),
       filmRight: Math.round(filmRight),
       cropSeen,
-      count: renderer.typeGeo.length,
+      count,
     }
   })
 
@@ -334,6 +357,7 @@ test('rolls a sixth clip into the first free frame', async ({ page }) => {
   const manifest = await page.evaluate(() => {
     const renderer = window.__vyraRenderer
     return {
+      duration: renderer.manifest.duration,
       frameCount: renderer.manifest.frameCount,
       segments: renderer.manifest.frames.map((segment) => ({
         id: segment.id,
@@ -341,6 +365,7 @@ test('rolls a sixth clip into the first free frame', async ({ page }) => {
         assetId: segment.assetId,
         enterAt: segment.enterAt,
         exitAt: segment.exitAt,
+        playable: segment.playable,
       })),
       swaps: renderer.manifest.swaps,
     }
@@ -349,7 +374,6 @@ test('rolls a sixth clip into the first free frame', async ({ page }) => {
   expect(manifest.frameCount).toBe(5)
   expect(manifest.segments).toHaveLength(6)
   expect(manifest.swaps).toBe(1)
-  expect(manifest.segments.filter((segment) => segment.exitAt != null)).toHaveLength(1)
 
   const lanes = new Map()
   for (const segment of manifest.segments) {
@@ -357,41 +381,43 @@ test('rolls a sixth clip into the first free frame', async ({ page }) => {
   }
   expect([...lanes.values()].sort()).toEqual([1, 1, 1, 1, 2])
 
+  // The first card on the reused lane is the one that hands over; the other
+  // lanes run out and fade, so only one card is left to end the take.
+  const replaced = manifest.segments.find((segment) => segment.lane === 2 && segment.exitAt != null)
+  const newcomer = manifest.segments.find(
+    (segment) => segment.lane === replaced.lane && segment.id !== replaced.id,
+  )
+  expect(newcomer).toBeTruthy()
+  expect(newcomer.enterAt).toBeGreaterThan(replaced.exitAt)
+
   const early = await boxesAt(page, 0.6)
   const late = await boxesAt(page, 7)
   expect(early).toHaveLength(5)
-  expect(late).toHaveLength(5)
+  expect(late).toHaveLength(1)
+  expect(late[0].assetId).toBe(newcomer.assetId)
+  expect(late[0].lane).toBe(newcomer.lane)
 
-  const sweep = await page.evaluate(() => {
+  const earlyFrame = early.find((frame) => frame.lane === replaced.lane)
+  expect(earlyFrame.id).toBe(replaced.id)
+
+  const sweep = await page.evaluate((duration) => {
     const renderer = window.__vyraRenderer
     renderer.pause()
     const seen = new Set()
     const counts = []
-    for (let t = 0; t <= 12.001; t += 0.125) {
+    for (let t = 0; t <= duration + 0.001; t += 0.125) {
       const frames = renderer.frameBoxes(t)
       counts.push({ t: Number(t.toFixed(3)), count: frames.length })
       for (const frame of frames) seen.add(frame.segment.id)
     }
     return { counts, seen: [...seen] }
-  })
+  }, manifest.duration)
   expect(sweep.seen).toHaveLength(6)
   for (const row of sweep.counts) {
     if (row.t < 1) continue
-    expect(row.count).toBeGreaterThanOrEqual(4)
+    expect(row.count).toBeGreaterThanOrEqual(1)
     expect(row.count).toBeLessThanOrEqual(5)
   }
-
-  const swapped = manifest.segments.find((segment) => segment.exitAt != null)
-  const newcomer = manifest.segments.find(
-    (segment) => segment.lane === swapped.lane && segment.id !== swapped.id,
-  )
-  expect(newcomer.enterAt).toBeGreaterThan(swapped.exitAt)
-
-  const earlyFrame = early.find((frame) => frame.lane === swapped.lane)
-  const lateFrame = late.find((frame) => frame.lane === swapped.lane)
-  expect(earlyFrame.id).toBe(swapped.id)
-  expect(lateFrame.id).toBe(newcomer.id)
-  expect(lateFrame.assetId).toBe(newcomer.assetId)
 })
 
 test('hugs the film with headline and subtitle in every type voice', async ({ page }) => {
@@ -605,6 +631,8 @@ test('exports a real landscape MP4', async ({ page }) => {
   await openStudio(page)
   await compose(page)
 
+  const take = await page.evaluate(() => window.__vyraRenderer.manifest.duration)
+
   const downloadPromise = page.waitForEvent('download', { timeout: 240_000 })
   await page.getByRole('button', { name: /export mp4/i }).click()
   const download = await downloadPromise
@@ -617,6 +645,81 @@ test('exports a real landscape MP4', async ({ page }) => {
   expect(readTkhdDimensions(buffer)).toEqual({ width: 1920, height: 1080 })
 
   const duration = readMvhdDuration(buffer)
-  expect(duration).toBeGreaterThan(11.5)
-  expect(duration).toBeLessThan(12.5)
+  expect(Math.abs(duration - take)).toBeLessThan(0.2)
+})
+
+function makeClip(index, duration) {
+  return {
+    id: `clip-${index}`,
+    name: `clip-${String(index).padStart(2, '0')}.mp4`,
+    size: 1024 * 1024,
+    duration,
+    orientation: 'portrait',
+    brightness: 0.5,
+    detail: 0.5,
+    motion: 0.5,
+    curve: [0.25, 0.45, 0.65, 0.5, 0.35],
+  }
+}
+
+test('plays every clip from its first frame to its last', async () => {
+  const clips = [4.2, 7.5, 5.9].map((duration, index) => makeClip(index, duration))
+  const composition = buildComposition({ clips, headline: 'H', subtitle: 'S', nonce: 1 })
+
+  for (const segment of composition.frames) {
+    const clip = clips.find((item) => item.id === segment.assetId)
+    expect(segment.inPoint).toBe(0)
+    expect(segment.playable).toBeCloseTo(clip.duration, 3)
+  }
+
+  const lastEnd = Math.max(
+    ...composition.frames.map((segment) => segment.enterAt + segment.playable),
+  )
+  expect(composition.duration).toBeCloseTo(lastEnd + 0.6, 2)
+  // The clip that closes the shot is held through the global fade; every lane
+  // that ran out earlier fades on its own.
+  const finals = new Map()
+  for (const segment of composition.frames) {
+    const previous = finals.get(segment.lane)
+    if (!previous || segment.enterAt > previous.enterAt) finals.set(segment.lane, segment)
+  }
+  const held = [...finals.values()].filter((segment) => segment.exitAt == null)
+  expect(held).toHaveLength(1)
+  expect(held[0].enterAt + held[0].playable).toBeCloseTo(lastEnd, 3)
+})
+
+test('queues sixteen clips across five lanes', async () => {
+  const clips = Array.from({ length: 16 }, (_, index) =>
+    makeClip(index, 3 + (index % 4)),
+  )
+  const composition = buildComposition({ clips, headline: 'H', subtitle: 'S', nonce: 2 })
+
+  expect(composition.frameCount).toBe(5)
+  expect(composition.frames).toHaveLength(16)
+  expect(composition.swaps).toBe(11)
+
+  const lanes = new Map()
+  for (const segment of composition.frames) {
+    lanes.set(segment.lane, (lanes.get(segment.lane) ?? 0) + 1)
+    const clip = clips.find((item) => item.id === segment.assetId)
+    expect(segment.inPoint).toBe(0)
+    expect(segment.playable).toBeCloseTo(clip.duration, 3)
+  }
+  expect(lanes.size).toBe(5)
+  // Every queued clip lands on a lane, so no clip is dropped.
+  expect([...lanes.values()].reduce((sum, count) => sum + count, 0)).toBe(16)
+
+  const lastEnd = Math.max(
+    ...composition.frames.map((segment) => segment.enterAt + segment.playable),
+  )
+  expect(composition.duration).toBeCloseTo(lastEnd + 0.6, 2)
+})
+
+test('accepts sixteen clips in the studio', async ({ page }) => {
+  test.setTimeout(180_000)
+  await openStudio(page)
+  await upload(page, 16)
+
+  await expect(page.getByText('16/16')).toBeVisible()
+  await expect(page.getByRole('button', { name: /^Remove / })).toHaveCount(16)
 })

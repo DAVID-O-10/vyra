@@ -2,6 +2,7 @@ import { useRef, useState } from 'react'
 import { Upload } from 'lucide-react'
 import { cx } from '../ui/cx'
 import { CornerTicks } from '../ui/CornerTicks'
+import { LIMITS } from '../../lib/constants'
 
 export function UploadZone({ onFiles, disabled = false, reading = false, count = 0 }) {
   const inputRef = useRef(null)
@@ -84,7 +85,10 @@ export function UploadZone({ onFiles, disabled = false, reading = false, count =
             )}
           </p>
           <p className="mono-meta mt-2 text-steel/60">
-            MP4 · MOV · WEBM&nbsp;&nbsp;/&nbsp;&nbsp;MAX 8 CLIPS · 200 MB
+            MP4 · MOV · WEBM&nbsp;&nbsp;/&nbsp;&nbsp;MAX {LIMITS.maxClips} CLIPS · 200 MB EACH
+          </p>
+          <p className="mono-meta mt-1 text-[9px] text-steel/40">
+            10–20 S CLIPS PLAY BEST · EVERY CLIP RUNS TO ITS END
           </p>
         </div>
         {count > 0 && (

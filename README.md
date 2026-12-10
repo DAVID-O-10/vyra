@@ -23,25 +23,25 @@ npm run preview
 | Property | Value |
 | --- | --- |
 | Stage | 1920 × 1080 landscape (16:9) |
-| Cards | Up to 5 portrait plates, 55% of the stage height at five |
+| Cards | Up to 5 portrait plates on stage, 55% of the stage height at five |
 | Picture | A true 9:16 window spanning the full card width |
 | Bleed | The outer plates run up to ~5% of the stage width past the trim |
-| Duration | 12 s, silent |
+| Duration | Set by the footage — every clip plays to its own end |
 | Frame rate | 30 fps |
 
 Each card is cut taller than 9:16 — equal 15% bands top and bottom, with the film filling the remaining 70% edge to edge. That keeps the picture at exactly 9:16 without a crop, while the type sits on the matte: the headline tight above the film, the supporting line tight below. No word is ever set on the footage. At five cards the two outer plates sit just inside the trim, and the shared camera drift carries them past the edge; their type is measured against the worst crop, so the picture can be cut by the frame while every word stays whole and the column steps inward to keep a constant visible margin.
 
-Cards never touch: each one follows its own path across the black field, and a planning pass checks the whole 12-second timeline before any clip is placed. If two paths could ever meet, only the card that causes the conflict is calmed, so one tight corner never freezes the stage. When a card's clip ends, that card leaves and the next queued clip enters the same path. With fewer than five clips, fewer cards open the stage; with more, the remaining clips wait in line. When the queue is spent, the last cards hold.
+Cards never touch: each one follows its own path across the black field, and a planning pass checks the whole take before any clip is placed. If two paths could ever meet, only the card that causes the conflict is calmed, so one tight corner never freezes the stage. A card plays its clip from the first frame to the last; when that clip ends, the next queued clip enters the same path. With fewer than five clips, fewer cards open the stage. With up to sixteen, the remaining clips wait in line; a lane that runs out fades its card away, so the wall thins to the clip that closes the shot. The take ends on that clip's final frame.
 
 
 ## How it works
 
-1. **Footage** — up to 8 clips (MP4 / MOV / WebM), 200 MB each, 0.8–120 s. Each clip is probed locally for duration, dimensions, brightness, detail and motion.
+1. **Footage** — up to 16 clips (MP4 / MOV / WebM), 200 MB each, 0.8–120 s. Each clip is probed locally for duration, dimensions, brightness, detail and motion.
 2. **Words** — one headline (48 characters) and one supporting line (64 characters), repeated in the bands of every card.
-3. **Composition** — clips are scored, then dealt into planned paths. Path geometry, queue order, in-points and motion are deterministic for a given brief, so the preview and the export match. Changing type or filter never changes the arrangement.
+3. **Composition** — clips are scored, then dealt into planned lanes. Every clip plays in full, from its first frame to its last. Path geometry, lane order and motion are deterministic for a given brief, so the preview and the export match. Changing type or filter never changes the arrangement.
 4. **Export** — the same renderer draws each frame at 30 fps into a canvas. Every frame seeks the clips to its exact time first, so the file cannot drift against the timeline. WebCodecs encodes H.264 and `mp4-muxer` wraps it in an MP4. Browsers without WebCodecs use MediaRecorder (MP4 where available, otherwise WebM).
 
-Every output is a 12-second, silent 1920 × 1080 master. The browser's normal download flow puts it in your Downloads folder (or wherever you choose). Nothing leaves the machine.
+Every output is a silent 1920 × 1080 master whose length is set by the footage: it runs until the last clip finishes. The browser's normal download flow puts it in your Downloads folder (or wherever you choose). Nothing leaves the machine.
 
 ## Motion
 
@@ -49,11 +49,11 @@ The stage pans like a camera tracking along a wall of screens: one slow lateral 
 
 - **Entrances** land on a 120 BPM sixteenth-note grid. Each card scales up from 90% and fades in on its own beat, so the stage assembles from the middle outward. Text rises on the same beat.
 - **Paths** are free: each card owns two sines on separate clocks, its own harmonics, phase, speed and a gentle rotation of around ±2°. The shared pan never changes the spacing between cards; the individual paths do, with varied speeds and phases so the wall sweeps rather than vibrates. Cards are scattered across the stage rather than parked in a row.
-- **Bleed** — the sweep starts at the right of the wall and travels left, so the outer plates leave the frame at opposite ends of the take. The planner measures how far each plate will run past the trim over the whole shot and sizes that plate's type column against it: the film is cut by the frame, the words are not. While a plate is out, its column steps inward so the visible margin stays constant instead of collapsing to the edge.
+- **Bleed** — one slow camera pass runs right to left across the whole take, so the outer plates leave the frame at opposite ends of the shot however long the footage runs. The planner measures how far each plate will run past the trim over the whole shot and sizes that plate's type column against it: the film is cut by the frame, the words are not. While a plate is out, its column steps inward so the visible margin stays constant instead of collapsing to the edge.
 - **Clip-led** — the probe measures how the footage moves across its own timeline, step by step. That curve is the card's energy: a still shot calms the card, a moving shot opens its drift, a cut punches the film in by up to 10% while the card takes a short breath of scale, and the violet rule on the card reads out the live level. Everything is read from the file, never from the clock, so the preview and the export react identically.
-- **No collisions** — before any clip is placed, the planner samples the full 12 seconds at 50 frames a second with the card's rotation included. Cards are settled against the ones already placed, so a tight pair calms only those two. The clip-led layer always scales the planned path down, never up, so reacting to footage can never produce a touch.
-- **Handover** — a card plays its clip once. When the clip ends, the card exits and the next queued clip enters that same path after the exit clears, so cards never stack.
-- **Outro** fades to brand black over the last 0.6 s, so the export ends cleanly and the preview loops seamlessly.
+- **No collisions** — before any clip is placed, the planner samples the whole take with the card's rotation included. Cards are settled against the ones already placed, so a tight pair calms only those two. The clip-led layer always scales the planned path down, never up, so reacting to footage can never produce a touch.
+- **Handover** — a card plays its clip from the first frame to the last. When the clip ends, the card exits and the next queued clip enters that same lane after the exit clears, so cards never stack. A lane with nothing queued fades out, and the last clip on the longest lane carries the take to its end.
+- **Outro** — the last clip holds while the shot fades to brand black over its final 0.6 s, so the export ends cleanly and the preview stops on the last frame.
 
 ## Reliability
 
@@ -94,7 +94,8 @@ Obsidian `#090B12`, Midnight Slate `#171B2A`, Electric Violet `#8057FF`, Cloud W
 
 - Chrome or Edge with hardware acceleration is recommended for preview and export. Safari can export MP4 through MediaRecorder where supported.
 - Export renders frame by frame with exact clip seeks. Keep the tab focused until the download starts; you can cancel from the stage.
-- A single card carries one clip at a time. With fewer than five clips, only that many cards open the stage.
+- A single card carries one clip at a time. With fewer than five clips, only that many cards open the stage. Up to sixteen clips can be queued; each lane takes the next clip as soon as its current one finishes.
+- Longer libraries make longer takes: export time and memory grow with the total running time, and the stage shows an estimate while encoding.
 - Cards stay fully on the stage vertically; only the outer plates run past the left and right trim, and their type is set to stay whole inside the frame at every moment.
 - Audio is muted in this milestone. Server-side rendering (Express / FFmpeg / Remotion), accounts and shareable projects are out of scope for this build.
 
@@ -105,7 +106,7 @@ npm run test:e2e          # Playwright, uses installed Chrome
 npm run test:e2e:headed
 ```
 
-The suite covers the landscape stage and five-card composition, compact plates at 55% of the stage height with a true 9:16 film and a shared pan, long-copy safety, the headline and subtitle tight against the film in all four type voices, free clip-led motion with a dense rotated sweep proving no two cards ever touch, the wall bleeding past both trims while every word stays inside the frame, the six-clip handover into a freed path, natural colour as the default look, live restyling without recomposition, draft restoration after reload, and a real landscape MP4 verified for frame dimensions and duration.
+The suite covers the landscape stage and five-card composition, compact plates at 55% of the stage height with a true 9:16 film and a shared pan, long-copy safety, the headline and subtitle tight against the film in all four type voices, free clip-led motion with a dense rotated sweep proving no two cards ever touch, the wall bleeding past both trims while every word stays inside the frame, full-length playback with a take that ends on the last clip, sixteen clips accepted and queued across five lanes, early lanes fading out, natural colour as the default look, live restyling without recomposition, draft restoration after reload, and a real landscape MP4 verified for frame dimensions and duration.
 
 ## Structure
 

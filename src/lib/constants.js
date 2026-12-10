@@ -1,5 +1,5 @@
 export const LIMITS = {
-  maxClips: 8,
+  maxClips: 16,
   maxBytes: 200 * 1024 * 1024,
   minDuration: 0.8,
   maxDuration: 120,
@@ -9,8 +9,9 @@ export const LIMITS = {
 
 export const COMPOSITION = {
   fps: 30,
-  duration: 12,
   intensity: 0.8,
+  // The take fades to black over its final 0.6 s, after the last clip ends.
+  tail: 0.6,
 }
 
 export const STAGES = [

@@ -17,6 +17,10 @@ import { easeInOutSine, easeOutQuart } from './random'
  * rotation, a small breath of scale and the punch inside the film. All of it is
  * read from the file, so it is identical in the preview and in the export.
  *
+ * The take is as long as the footage needs: every clip plays to its own end,
+ * queued clips take over a card one after another, and the camera makes one
+ * slow pass across the whole length rather than looping on a fixed clock.
+ *
  * A planning pass checks the whole timeline and refuses any set of paths where
  * two cards could touch — the pan is shared, so it can never change the spacing
  * between cards.
@@ -40,20 +44,30 @@ export const CARD_ASPECT = FRAME_ASPECT * (1 - BAND_TOP - BAND_BOTTOM)
 
 // The shared camera drift: the whole group slides sideways together, like a
 // hand-held pan along a wall. It never changes the space between cards. The
-// sweep starts at the right of the wall and travels left across the take, so
-// both outer plates leave the frame at opposite ends of the shot.
+// sweep starts at the right of the wall and reaches the left trim as the take
+// ends, so both outer plates leave the frame at opposite ends of the shot.
 const PAN_X = 0.03
 const PAN_Y = 0.012
+// Fallback period for manifests built before the take length was dynamic.
 const PAN_W = 0.28
 const PAN_P = Math.PI / 2
 const HANDHELD = 0.0035
 
-function cameraX(t) {
-  return PAN_X * Math.sin(t * PAN_W + PAN_P) + HANDHELD * Math.sin(t * 1.7 + 0.4)
+/*
+ * One slow camera pass across the take, however long the footage runs: the pan
+ * starts at the right of the wall and reaches the left trim as the last clip
+ * ends. Long takes sweep rather than oscillate.
+ */
+export function panWFor(duration) {
+  return Math.PI / Math.max(1, duration)
 }
 
-function cameraY(t) {
-  return PAN_Y * Math.sin(t * PAN_W * 0.7 + 1.1) + HANDHELD * Math.sin(t * 1.3 + 2.2)
+function cameraX(t, panW = PAN_W) {
+  return PAN_X * Math.sin(t * panW + PAN_P) + HANDHELD * Math.sin(t * 1.7 + 0.4)
+}
+
+function cameraY(t, panW = PAN_W) {
+  return PAN_Y * Math.sin(t * panW * 0.7 + 1.1) + HANDHELD * Math.sin(t * 1.3 + 2.2)
 }
 
 // Resting centres. They are staggered rather than lined up, and every pair is
@@ -77,6 +91,25 @@ const PLAN_PAD = 10
 // reactive breath of scale can never break the no-touch guarantee.
 const PLAN_GROW = 1.018
 
+// Sampling the whole take at 50 Hz would get expensive on very long takes, so
+// the planner coarsens to at most 10 samples a second. Cards move slowly; the
+// clearance margin absorbs the wider step.
+function sweepStep(duration) {
+  return Math.max(PLAN_STEP, Math.min(0.1, duration / 3000))
+}
+
+/*
+ * Lanes ordered from the centre outward. The centre card opens the stage and
+ * the outer plates follow a beat behind, so the wall assembles itself rather
+ * than snapping on all at once. Stable and independent of the random planner.
+ */
+export function laneOrder(count) {
+  const n = Math.max(1, Math.min(MAX_FRAMES, count))
+  return [...ANCHORS[n].keys()].sort(
+    (a, b) => Math.abs(ANCHORS[n][a][0] - 0.5) - Math.abs(ANCHORS[n][b][0] - 0.5),
+  )
+}
+
 // How far the footage moves a card. A still shot keeps 45% of its planned
 // drift; a loud one gets all of it. Never above 1, which is what the planner
 // budgeted for.
@@ -92,15 +125,16 @@ export function cardSize(count) {
 }
 
 function pathBox(path, t) {
+  const panW = path.panW ?? PAN_W
   const cx =
     (path.x +
-      cameraX(t) +
+      cameraX(t, panW) +
       path.ax * Math.sin(t * path.wx + path.px) +
       path.ax2 * Math.sin(t * path.wx2 + path.px2)) *
     PLAN_W
   const cy =
     (path.y +
-      cameraY(t) +
+      cameraY(t, panW) +
       path.ay * Math.sin(t * path.wy + path.py) +
       path.ay2 * Math.sin(t * path.wy2 + path.py2)) *
     PLAN_H
@@ -116,9 +150,12 @@ function pathBox(path, t) {
   return { l: cx - halfW, r: cx + halfW, t: cy - halfH, b: cy + halfH }
 }
 
-// Whether one card stays clear of the cards already settled around it.
-function clearOfEarlier(paths, index) {
-  for (let t = 0; t <= 12.001; t += PLAN_STEP) {
+// Whether one card stays clear of the cards already settled around it, across
+// the whole take. The take is stamped with its pan period so a long clip does
+// not make the camera oscillate.
+function clearOfEarlier(paths, index, duration) {
+  const step = sweepStep(duration)
+  for (let t = 0; t <= duration + 0.001; t += step) {
     const A = pathBox(paths[index], t)
     for (let j = 0; j < index; j += 1) {
       const B = pathBox(paths[j], t)
@@ -150,19 +187,21 @@ function calm(path, factor) {
  * clipped at the trim. The words are set against this measurement, which is
  * what lets the wall bleed without ever cropping the type.
  */
-function bleedFor(path) {
+function bleedFor(path, duration) {
   // Match the planner's box: a touch larger than the card ever renders, so the
   // reactive breath of scale can never outrun the measured crop.
+  const panW = path.panW ?? PAN_W
+  const step = sweepStep(duration)
   const w = path.w * PLAN_W * PLAN_GROW
   const h = path.h * PLAN_H * PLAN_GROW
   const half = w / 2 + (h / 2) * Math.abs(path.spin)
   let left = 0
   let right = 0
 
-  for (let t = 0; t <= 12.001; t += PLAN_STEP) {
+  for (let t = 0; t <= duration + 0.001; t += step) {
     const cx =
       (path.x +
-        cameraX(t) +
+        cameraX(t, panW) +
         path.ax * Math.sin(t * path.wx + path.px) +
         path.ax2 * Math.sin(t * path.wx2 + path.px2)) *
       PLAN_W
@@ -238,18 +277,22 @@ function candidatePaths(count, random) {
  * against the cards already placed: if two of them could ever touch, only the
  * newcomer is calmed, so one tight corner never freezes the whole stage. The
  * resting anchors are already clear, so calming always reaches a safe set.
+ *
+ * `duration` is the length of the take, so the camera pan and the clearance
+ * sweep cover the whole shot instead of a fixed twelve seconds.
  */
-export function planCards(count, random) {
+export function planCards(count, random, duration = 12) {
   const n = Math.max(1, Math.min(MAX_FRAMES, count))
+  const panW = panWFor(duration)
   let best = null
 
   for (let attempt = 0; attempt < 12; attempt += 1) {
-    const paths = candidatePaths(n, random)
+    const paths = candidatePaths(n, random).map((path) => ({ ...path, panW }))
     let settled = true
 
     for (let i = 0; i < paths.length; i += 1) {
       let step = 0
-      while (step < 18 && !clearOfEarlier(paths, i)) {
+      while (step < 18 && !clearOfEarlier(paths, i, duration)) {
         paths[i] = calm(paths[i], 0.8)
         step += 1
       }
@@ -260,8 +303,8 @@ export function planCards(count, random) {
     if (settled) break
   }
 
-  const settledPaths = best ?? candidatePaths(n, random)
-  return settledPaths.map((path) => ({ ...path, ...bleedFor(path) }))
+  const settledPaths = best ?? candidatePaths(n, random).map((path) => ({ ...path, panW }))
+  return settledPaths.map((path) => ({ ...path, ...bleedFor(path, duration) }))
 }
 
 export function beatAt(value) {
@@ -316,6 +359,7 @@ export function frameBoxAt(segment, t, W, H) {
 
   const energy = motionEnergy(segment, t)
   const drive = segment.motionCurve ? DRIVE_REST + DRIVE_RANGE * energy : 1
+  const panW = segment.panW ?? PAN_W
 
   const swayX =
     (segment.ax * Math.sin(t * segment.wx + segment.px) +
@@ -325,8 +369,8 @@ export function frameBoxAt(segment, t, W, H) {
     (segment.ay * Math.sin(t * segment.wy + segment.py) +
       segment.ay2 * Math.sin(t * segment.wy2 + segment.py2)) *
     drive
-  const cx = (segment.x + cameraX(t) + swayX) * W
-  const cy = (segment.y + cameraY(t) + swayY) * H
+  const cx = (segment.x + cameraX(t, panW) + swayX) * W
+  const cy = (segment.y + cameraY(t, panW) + swayY) * H
   const rotation = segment.spin * Math.sin(t * segment.sw + segment.sp) * drive
 
   const breath = 1 + PULSE * (energy - 0.35)

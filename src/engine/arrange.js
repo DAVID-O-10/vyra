@@ -1,24 +1,28 @@
 import { COMPOSITION } from '../lib/constants'
 import { resolveFormat } from '../lib/formats'
 import { clamp } from '../lib/format'
-import { hashString, mulberry32, range } from './random'
-import { BEAT, MAX_FRAMES, beatAt, planCards } from './frames'
+import { hashString, mulberry32 } from './random'
+import { BEAT, MAX_FRAMES, beatAt, laneOrder, planCards } from './frames'
 import { DEFAULT_TYPE_STYLE } from './typography'
 
 /*
  * One landscape stage, five portrait cards.
  *
- * Clips are scored, then dealt into the paths in order. The first five open the
- * stage; every clip after that waits in line. A card plays its clip once, and
- * when that clip runs out the card leaves and the next clip in line takes the
- * same path. Nothing about the timing is shared: each card owns its own clip,
- * its own in-point and its own slow curve across the black field.
+ * Clips are scored, then dealt into the lanes in order. The first five open the
+ * stage; every clip after that waits in line. A card plays its clip from the
+ * first frame to the last, and when that clip runs out the next clip in line
+ * takes the same lane. Nothing about the timing is shared: each card owns its
+ * own clip and its own slow curve across the black field.
+ *
+ * The take is as long as the footage needs. Every clip plays to its own end, so
+ * the composition stops on the last frame of the last clip — there is no fixed
+ * twelve-second window and no clip is cut short. A lane that runs out early
+ * fades its card away; the wall thins until one card is left to close the shot.
  *
  * Paths are planned before any clip is placed, so restyling or regrading (which
  * rebuilds the manifest with the same seed) can never move a single card.
  */
 
-const HOLD_TAIL = 1.3
 const HANDOVER = 0.5
 
 export function scoreClip(clip) {
@@ -54,28 +58,85 @@ export function buildComposition({
   })
 
   const frameCount = Math.min(MAX_FRAMES, ranked.length)
-  const paths = planCards(frameCount, random)
-  const ranks = [...paths.keys()].sort(
-    (a, b) => Math.abs(paths[a].x - 0.5) - Math.abs(paths[b].x - 0.5),
-  )
+  const lanes = frameCount
+  const order = laneOrder(frameCount)
+  const laneEnter = new Map(order.map((lane, index) => [lane, 0.05 + index * BEAT]))
 
-  const segments = []
-  const makeSegment = (clip, pathIndex, enterAt) => {
-    const path = paths[pathIndex]
-    const headroom = Math.max(0, clip.duration - 1.2)
-    const inPoint = headroom > 0.05 ? range(random, 0, Math.min(headroom, 1.6)) : 0
-    const playable = Math.max(0.9, clip.duration - inPoint)
-    const segment = {
-      id: `frame-${segments.length}`,
-      lane: pathIndex,
-      assetId: clip.id,
+  /*
+   * Deal every clip onto a lane before planning the paths. The schedule depends
+   * only on clip lengths, so the take length is known before the planner sweeps
+   * the timeline. The first card in each lane opens the stage; each later clip
+   * takes the lane that finishes first, so nothing waits behind a long clip
+   * while a shorter lane is free.
+   */
+  const slots = []
+  const byLane = new Map()
+  const laneBusy = new Map()
+
+  const deal = (clip, lane, enterAt) => {
+    const previous = byLane.get(lane)
+    if (previous) {
+      previous.replaced = true
+      previous.exitAt = +previous.end.toFixed(3)
+    }
+    const slot = {
+      clip,
+      lane,
       enterAt: +enterAt.toFixed(3),
+      end: +(enterAt + Math.max(0.1, clip.duration)).toFixed(3),
       exitAt: null,
-      inPoint: +inPoint.toFixed(3),
+      replaced: false,
+    }
+    slots.push(slot)
+    byLane.set(lane, slot)
+    laneBusy.set(lane, slot.end)
+  }
+
+  for (let lane = 0; lane < lanes; lane += 1) {
+    deal(ranked[lane], lane, laneEnter.get(lane))
+  }
+
+  for (let next = lanes; next < ranked.length; next += 1) {
+    let lane = order[0]
+    for (const candidate of order) {
+      if (laneBusy.get(candidate) < laneBusy.get(lane)) lane = candidate
+    }
+    deal(ranked[next], lane, beatAt(laneBusy.get(lane) + HANDOVER))
+  }
+
+  const takeEnd = Math.max(...slots.map((slot) => slot.end))
+  const duration = +(takeEnd + COMPOSITION.tail).toFixed(3)
+
+  /*
+   * A card whose clip ends before the take does, with nothing queued behind it,
+   * fades out on its own. The card that defines the end is left alone, so the
+   * global fade to black closes the shot over its final frames.
+   */
+  for (const slot of slots) {
+    if (slot.replaced || slot.exitAt != null) continue
+    if (slot.end < takeEnd - 1e-3) slot.exitAt = +slot.end.toFixed(3)
+  }
+
+  const paths = planCards(frameCount, random, duration)
+
+  const segments = slots.map((slot, index) => {
+    const path = paths[slot.lane]
+    // Every clip plays from 0:00 to its own end. Nothing is trimmed, and the
+    // card hands over only after the picture has finished.
+    const playable = Math.max(0.1, slot.clip.duration)
+    return {
+      id: `frame-${index}`,
+      lane: slot.lane,
+      assetId: slot.clip.id,
+      enterAt: slot.enterAt,
+      exitAt: slot.exitAt,
+      inPoint: 0,
       playable: +playable.toFixed(3),
       // The clip's own motion curve: the card follows it while this clip runs.
-      motionCurve: Array.isArray(clip.curve) ? clip.curve : null,
-      motionSpan: +clip.duration.toFixed(3),
+      motionCurve: Array.isArray(slot.clip.curve) ? slot.clip.curve : null,
+      motionSpan: +slot.clip.duration.toFixed(3),
+      // One slow camera pass across the whole take, shared by preview and export.
+      panW: path.panW,
       x: path.x,
       y: path.y,
       w: path.w,
@@ -100,34 +161,7 @@ export function buildComposition({
       bleedLeft: path.bleedLeft ?? 0,
       bleedRight: path.bleedRight ?? 0,
     }
-    segments.push(segment)
-    return segment
-  }
-
-  for (let path = 0; path < frameCount; path += 1) {
-    const enterAt = 0.05 + ranks.indexOf(path) * BEAT
-    makeSegment(ranked[path], path, enterAt)
-  }
-
-  // The rolling queue: whichever running card runs out first hands its path to
-  // the next clip in line, and so on until the clips are spent.
-  let next = frameCount
-  while (next < ranked.length) {
-    let pick = null
-    for (const segment of segments) {
-      if (segment.exitAt != null) continue
-      const end = segment.enterAt + segment.playable
-      if (!pick || end < pick.end) pick = { segment, end }
-    }
-    if (!pick) break
-
-    const enterAt = beatAt(pick.end + HANDOVER)
-    if (enterAt > COMPOSITION.duration - HOLD_TAIL) break
-
-    pick.segment.exitAt = +Math.min(pick.end, COMPOSITION.duration - 0.75).toFixed(3)
-    makeSegment(ranked[next], pick.segment.lane, Math.min(enterAt, COMPOSITION.duration - 0.9))
-    next += 1
-  }
+  })
 
   return {
     id: `vyra-${seed.toString(36)}`,
@@ -137,7 +171,7 @@ export function buildComposition({
     stage: 'frames-on-black',
     typeStyle,
     look,
-    duration: COMPOSITION.duration,
+    duration,
     fps: COMPOSITION.fps,
     width: format.width,
     height: format.height,
@@ -148,7 +182,7 @@ export function buildComposition({
     },
     frames: segments,
     frameCount,
-    swaps: segments.filter((segment) => segment.exitAt != null).length,
+    swaps: slots.filter((slot) => slot.replaced).length,
     createdAt: Date.now(),
   }
 }

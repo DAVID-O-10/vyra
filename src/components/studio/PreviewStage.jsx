@@ -66,7 +66,19 @@ export function PreviewStage({ manifest, clips, onReshuffle, onPrepared }) {
       if (!playingRef.current) return
       const elapsed =
         (performance.now() - clockRef.current.start) / 1000 + clockRef.current.offset
-      const t = ((elapsed % manifest.duration) + manifest.duration) % manifest.duration
+      // The take ends when its last clip does. Stop on the final frame instead
+      // of looping; the play button restarts from the top.
+      if (elapsed >= manifest.duration) {
+        timeRef.current = manifest.duration
+        renderer.draw(manifest.duration)
+        setTime(manifest.duration)
+        playingRef.current = false
+        cancelAnimationFrame(rafRef.current)
+        renderer.pause()
+        setPlaying(false)
+        return
+      }
+      const t = Math.max(0, elapsed)
       timeRef.current = t
       renderer.draw(t)
       const now = performance.now()
@@ -142,12 +154,16 @@ export function PreviewStage({ manifest, clips, onReshuffle, onPrepared }) {
       setPlaying(false)
       return
     }
+    // Replay from the top once the take has run out.
+    const start = timeRef.current >= manifest.duration - 0.01 ? 0 : timeRef.current
+    timeRef.current = start
+    setTime(start)
     renderer.resume()
-    clockRef.current = { start: performance.now(), offset: timeRef.current }
+    clockRef.current = { start: performance.now(), offset: start }
     playingRef.current = true
     setPlaying(true)
     loopRef.current?.()
-  }, [])
+  }, [manifest.duration])
 
   const handleSeek = useCallback((value) => {
     const renderer = rendererRef.current
