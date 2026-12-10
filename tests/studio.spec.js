@@ -1,0 +1,622 @@
+import fs from 'node:fs'
+import path from 'node:path'
+import { expect, test } from '@playwright/test'
+
+const CLIP = path.resolve('tests/fixtures/sample.mp4')
+const HEADLINE = 'EVERY FRAME A MEMORY'
+const SUBTITLE = 'Shot on the edge of daylight'
+const STAGE = { width: 960, height: 540 }
+
+function readTkhdDimensions(buffer) {
+  const marker = buffer.indexOf(Buffer.from('tkhd'))
+  if (marker < 0) throw new Error('No tkhd box in the exported file.')
+  const start = marker - 4
+  const size = buffer.readUInt32BE(start)
+  const end = start + size
+  return {
+    width: Math.round(buffer.readUInt32BE(end - 8) / 65536),
+    height: Math.round(buffer.readUInt32BE(end - 4) / 65536),
+  }
+}
+
+function readMvhdDuration(buffer) {
+  const marker = buffer.indexOf(Buffer.from('mvhd'))
+  if (marker < 0) throw new Error('No mvhd box in the exported file.')
+  const start = marker - 4
+  const version = buffer.readUInt8(start + 8)
+  if (version === 1) {
+    const timescale = buffer.readUInt32BE(start + 28)
+    const duration = Number(buffer.readBigUInt64BE(start + 32))
+    return duration / timescale
+  }
+  const timescale = buffer.readUInt32BE(start + 20)
+  const duration = buffer.readUInt32BE(start + 24)
+  return duration / timescale
+}
+
+async function openStudio(page) {
+  await page.goto('/')
+  await page.getByRole('button', { name: /start a composition/i }).first().click()
+  await expect(
+    page.getByRole('heading', { name: /create a cinematic composition/i }),
+  ).toBeVisible()
+}
+
+async function fillBrief(page, { headline = HEADLINE, subtitle = SUBTITLE } = {}) {
+  const inputs = page.locator('input[type=text]')
+  await inputs.nth(0).fill(headline)
+  await inputs.nth(1).fill(subtitle)
+}
+
+async function upload(page, count = 1) {
+  await page.setInputFiles(
+    'input[type=file]',
+    count === 1 ? CLIP : Array.from({ length: count }, () => CLIP),
+  )
+  await expect(page.getByText(`${String(count).padStart(2, '0')}/8`)).toBeVisible()
+}
+
+async function create(page) {
+  await page.getByRole('button', { name: /create my masterpiece/i }).click()
+  await expect(page.getByText('COMPOSITION READY')).toBeVisible({ timeout: 60_000 })
+  await expect(page.locator('canvas')).toBeVisible()
+}
+
+async function compose(page, { clipCount = 1, headline = HEADLINE, subtitle = SUBTITLE } = {}) {
+  await upload(page, clipCount)
+  await fillBrief(page, { headline, subtitle })
+  await create(page)
+}
+
+const boxesAt = (page, t) =>
+  page.evaluate((time) => {
+    const renderer = window.__vyraRenderer
+    if (!renderer) throw new Error('The dev renderer handle is missing.')
+    renderer.pause()
+    renderer.draw(time)
+    return renderer.frameBoxes(time).map(({ segment, box }) => ({
+      id: segment.id,
+      lane: segment.lane,
+      assetId: segment.assetId,
+      cx: box.cx,
+      cy: box.cy,
+      w: box.w,
+      h: box.h,
+      rotation: box.rotation,
+    }))
+  }, t)
+
+test('composes a landscape stage', async ({ page }) => {
+  await openStudio(page)
+  await compose(page)
+
+  await expect
+    .poll(() =>
+      page.locator('canvas').evaluate((canvas) => ({
+        width: canvas.width,
+        height: canvas.height,
+      })),
+    )
+    .toEqual(STAGE)
+
+  await expect(page.getByText('16:9 / 1920×1080')).toBeVisible()
+  await expect(page.getByText(HEADLINE).first()).toBeVisible()
+  await expect(page.getByText('01 FRAMES').first()).toBeVisible()
+
+  const box = await page.locator('canvas').boundingBox()
+  expect(box).not.toBeNull()
+  expect(Math.abs(box.width / box.height - 16 / 9)).toBeLessThan(0.02)
+})
+
+test('renders long copy without overflowing the limit', async ({ page }) => {
+  await openStudio(page)
+  const headline = 'A CINEMATIC MEMORY OF EVERY SINGLE FRAME'
+  const subtitle = 'SHOT ON THE EDGE OF DAYLIGHT WHERE THE CITY MEETS THE WATER'
+  expect(headline.length).toBeLessThanOrEqual(48)
+  expect(subtitle.length).toBeLessThanOrEqual(64)
+
+  await compose(page, { headline, subtitle })
+  await expect(page.getByText(headline).first()).toBeVisible()
+  await expect(page.locator('[role="alert"]')).toHaveCount(0)
+
+  const geo = await page.evaluate(() => {
+    const renderer = window.__vyraRenderer
+    renderer.pause()
+    renderer.draw(3)
+    return renderer.typeGeo.map((item) => ({
+      headlineTop: item.headlineTop,
+      headlineBottom: item.headlineBottom,
+      subtitleTop: item.subtitleTop,
+      subtitleBottom: item.subtitleBottom,
+      videoTop: item.videoTop,
+      videoBottom: item.videoBottom,
+      box: item.box,
+    }))
+  })
+  expect(geo).toHaveLength(1)
+  const [frame] = geo
+  expect(frame.headlineTop).toBeGreaterThan(-frame.box.h / 2)
+  expect(frame.headlineBottom).toBeLessThanOrEqual(frame.videoTop + 0.5)
+  expect(frame.subtitleTop).toBeGreaterThanOrEqual(frame.videoBottom - 0.5)
+  expect(frame.subtitleBottom).toBeLessThanOrEqual(frame.box.h / 2 + 0.5)
+})
+
+test('moves every frame freely without touching its neighbours', async ({ page }) => {
+  test.setTimeout(120_000)
+  await openStudio(page)
+  await compose(page, { clipCount: 5 })
+
+  const first = await boxesAt(page, 2)
+  const second = await boxesAt(page, 3.4)
+
+  expect(first).toHaveLength(5)
+  expect(second).toHaveLength(5)
+  expect(new Set(first.map((frame) => frame.lane)).size).toBe(5)
+
+  // Every card carries the motion curve of the clip it is showing, so the
+  // movement answers to the footage rather than to a single global clock.
+  const curves = await page.evaluate(() =>
+    window.__vyraRenderer.manifest.frames.map((segment) => ({
+      id: segment.id,
+      curve: segment.motionCurve,
+      span: segment.motionSpan,
+    })),
+  )
+  for (const entry of curves) {
+    expect(Array.isArray(entry.curve)).toBe(true)
+    expect(entry.curve.length).toBeGreaterThanOrEqual(5)
+    expect(entry.span).toBeGreaterThan(1)
+  }
+
+  // Cards are poster plates: 55% of the stage height at five, and cut taller
+  // than 9:16 so the picture can keep its proportion.
+  for (const frame of first) {
+    expect(frame.h / STAGE.height).toBeGreaterThan(0.52)
+    expect(frame.h / STAGE.height).toBeLessThan(0.58)
+    expect(frame.w / frame.h).toBeGreaterThan(0.37)
+    expect(frame.w / frame.h).toBeLessThan(0.42)
+  }
+
+  // The film inside is a true 9:16 window, so portrait footage is never cropped.
+  const films = await page.evaluate(() =>
+    window.__vyraRenderer
+      .frameBoxes(2)
+      .map(({ segment, box }) => ({ id: segment.id, w: box.video.w, h: box.video.h })),
+  )
+  for (const film of films) {
+    expect(Math.abs(film.w / film.h - 9 / 16)).toBeLessThan(0.01)
+  }
+
+  // The stage pans like a camera: the group's centre slides across the take.
+  const meanXu = async (t) => {
+    const boxes = await boxesAt(page, t)
+    return boxes.reduce((sum, frame) => sum + frame.cx, 0) / boxes.length
+  }
+  const panTravel = Math.abs((await meanXu(11)) - (await meanXu(1.5)))
+  expect(panTravel).toBeGreaterThan(STAGE.width * 0.03)
+
+  // They are scattered, not parked on one line.
+  const ys = first.map((frame) => frame.cy)
+  expect(Math.max(...ys) - Math.min(...ys)).toBeGreaterThan(STAGE.height * 0.12)
+
+  // And each one is on the move.
+  for (const frame of first) {
+    const later = second.find((item) => item.id === frame.id)
+    expect(later).toBeTruthy()
+    const moved = Math.hypot(later.cx - frame.cx, later.cy - frame.cy)
+    expect(moved).toBeGreaterThan(2)
+  }
+
+  const sweep = await page.evaluate(() => {
+    const renderer = window.__vyraRenderer
+    renderer.pause()
+    const W = renderer.width
+    const H = renderer.height
+    const aabb = (box) => {
+      const cos = Math.abs(Math.cos(box.rotation || 0))
+      const sin = Math.abs(Math.sin(box.rotation || 0))
+      const halfW = (cos * box.w + sin * box.h) / 2
+      const halfH = (sin * box.w + cos * box.h) / 2
+      return { l: box.cx - halfW, r: box.cx + halfW, t: box.cy - halfH, b: box.cy + halfH }
+    }
+    // The wall is allowed to leave the frame sideways, but only by a trim, and
+    // never top or bottom.
+    const BLEED = W * 0.05
+    const violations = []
+    let closest = Infinity
+    let leftBleed = 0
+    let rightBleed = 0
+    for (let t = 1; t <= 12.001; t += 0.1) {
+      const boxes = renderer
+        .frameBoxes(t)
+        .map(({ segment, box }) => ({ id: segment.id, ...aabb(box) }))
+      for (let a = 0; a < boxes.length; a += 1) {
+        for (let b = a + 1; b < boxes.length; b += 1) {
+          const A = boxes[a]
+          const B = boxes[b]
+          const gap = Math.max(B.l - A.r, A.l - B.r, B.t - A.b, A.t - B.b)
+          if (gap < Infinity) closest = Math.min(closest, gap)
+          if (gap < 0) violations.push({ t: Number(t.toFixed(2)), a: A.id, b: B.id })
+        }
+      }
+      for (const box of boxes) {
+        leftBleed = Math.max(leftBleed, -box.l)
+        rightBleed = Math.max(rightBleed, box.r - W)
+        if (
+          box.l < -BLEED ||
+          box.r > W + BLEED ||
+          box.t < -12 ||
+          box.b > H + 12
+        ) {
+          violations.push({ t: Number(t.toFixed(2)), offstage: box.id })
+        }
+      }
+    }
+    return {
+      violations: violations.slice(0, 5),
+      closest,
+      leftBleed: Math.round(leftBleed),
+      rightBleed: Math.round(rightBleed),
+    }
+  })
+
+  expect(sweep.violations).toEqual([])
+  expect(sweep.closest).toBeGreaterThan(-0.5)
+  // The wall really does run past the trim, on both sides of the take.
+  expect(sweep.leftBleed).toBeGreaterThan(8)
+  expect(sweep.rightBleed).toBeGreaterThan(8)
+})
+
+test('runs the wall past the frame without cropping a word', async ({ page }) => {
+  test.setTimeout(180_000)
+  await openStudio(page)
+  await compose(page, { clipCount: 5 })
+
+  const data = await page.evaluate(() => {
+    const renderer = window.__vyraRenderer
+    renderer.pause()
+    const W = renderer.width
+    let filmLeft = 0
+    let filmRight = W
+    let cropSeen = false
+    const bad = []
+
+    for (let t = 0.5; t <= 12.001; t += 0.5) {
+      renderer.draw(t)
+      const bounds = new Map(
+        renderer.frameBoxes(t).map(({ segment, box }) => {
+          const cos = Math.abs(Math.cos(box.rotation || 0))
+          const sin = Math.abs(Math.sin(box.rotation || 0))
+          const halfW = (cos * box.w + sin * box.h) / 2
+          return [segment.id, { l: box.cx - halfW, r: box.cx + halfW }]
+        }),
+      )
+      for (const item of renderer.typeGeo) {
+        if (item.textLeft < -0.5 || item.textRight > W + 0.5) {
+          bad.push({
+            t: Number(t.toFixed(1)),
+            id: item.id,
+            left: Math.round(item.textLeft),
+            right: Math.round(item.textRight),
+          })
+        }
+        const bound = bounds.get(item.id)
+        if (!bound) continue
+        filmLeft = Math.min(filmLeft, bound.l)
+        filmRight = Math.max(filmRight, bound.r)
+        if (bound.l < -2 || bound.r > W + 2) cropSeen = true
+      }
+    }
+
+    return {
+      bad: bad.slice(0, 5),
+      filmLeft: Math.round(filmLeft),
+      filmRight: Math.round(filmRight),
+      cropSeen,
+      count: renderer.typeGeo.length,
+    }
+  })
+
+  expect(data.count).toBe(5)
+  // No word ever leaves the stage, at any point, on any plate.
+  expect(data.bad).toEqual([])
+  // And the pictures do: the wall is a crop of a larger set of plates.
+  expect(data.cropSeen).toBe(true)
+  expect(data.filmLeft).toBeLessThan(-6)
+  expect(data.filmRight).toBeGreaterThan(STAGE.width + 6)
+})
+
+test('rolls a sixth clip into the first free frame', async ({ page }) => {
+  test.setTimeout(120_000)
+  await openStudio(page)
+  await compose(page, { clipCount: 6 })
+
+  const manifest = await page.evaluate(() => {
+    const renderer = window.__vyraRenderer
+    return {
+      frameCount: renderer.manifest.frameCount,
+      segments: renderer.manifest.frames.map((segment) => ({
+        id: segment.id,
+        lane: segment.lane,
+        assetId: segment.assetId,
+        enterAt: segment.enterAt,
+        exitAt: segment.exitAt,
+      })),
+      swaps: renderer.manifest.swaps,
+    }
+  })
+
+  expect(manifest.frameCount).toBe(5)
+  expect(manifest.segments).toHaveLength(6)
+  expect(manifest.swaps).toBe(1)
+  expect(manifest.segments.filter((segment) => segment.exitAt != null)).toHaveLength(1)
+
+  const lanes = new Map()
+  for (const segment of manifest.segments) {
+    lanes.set(segment.lane, (lanes.get(segment.lane) ?? 0) + 1)
+  }
+  expect([...lanes.values()].sort()).toEqual([1, 1, 1, 1, 2])
+
+  const early = await boxesAt(page, 0.6)
+  const late = await boxesAt(page, 7)
+  expect(early).toHaveLength(5)
+  expect(late).toHaveLength(5)
+
+  const sweep = await page.evaluate(() => {
+    const renderer = window.__vyraRenderer
+    renderer.pause()
+    const seen = new Set()
+    const counts = []
+    for (let t = 0; t <= 12.001; t += 0.125) {
+      const frames = renderer.frameBoxes(t)
+      counts.push({ t: Number(t.toFixed(3)), count: frames.length })
+      for (const frame of frames) seen.add(frame.segment.id)
+    }
+    return { counts, seen: [...seen] }
+  })
+  expect(sweep.seen).toHaveLength(6)
+  for (const row of sweep.counts) {
+    if (row.t < 1) continue
+    expect(row.count).toBeGreaterThanOrEqual(4)
+    expect(row.count).toBeLessThanOrEqual(5)
+  }
+
+  const swapped = manifest.segments.find((segment) => segment.exitAt != null)
+  const newcomer = manifest.segments.find(
+    (segment) => segment.lane === swapped.lane && segment.id !== swapped.id,
+  )
+  expect(newcomer.enterAt).toBeGreaterThan(swapped.exitAt)
+
+  const earlyFrame = early.find((frame) => frame.lane === swapped.lane)
+  const lateFrame = late.find((frame) => frame.lane === swapped.lane)
+  expect(earlyFrame.id).toBe(swapped.id)
+  expect(lateFrame.id).toBe(newcomer.id)
+  expect(lateFrame.assetId).toBe(newcomer.assetId)
+})
+
+test('hugs the film with headline and subtitle in every type voice', async ({ page }) => {
+  test.setTimeout(120_000)
+  await openStudio(page)
+  await compose(page, { clipCount: 3 })
+
+  const composition = () =>
+    page.evaluate(() => {
+      const renderer = window.__vyraRenderer
+      return {
+        id: renderer.manifest.id,
+        typeStyle: renderer.manifest.typeStyle,
+        frames: renderer.manifest.frames.map((segment) => ({
+          id: segment.id,
+          lane: segment.lane,
+          x: segment.x,
+          y: segment.y,
+          w: segment.w,
+          h: segment.h,
+        })),
+      }
+    })
+
+  const before = await composition()
+  expect(before.typeStyle).toBe('plate')
+  await page.evaluate(() => {
+    window.__vyraRenderer.__qaStamp = 1
+  })
+
+  for (const voice of ['plate', 'editorial', 'monument', 'terminal']) {
+    if (voice !== 'plate') {
+      await page
+        .getByRole('group', { name: 'Headline style' })
+        .getByRole('button', { name: new RegExp(voice, 'i') })
+        .click()
+      await expect
+        .poll(() => page.evaluate(() => window.__vyraRenderer?.manifest?.typeStyle), {
+          timeout: 30_000,
+        })
+        .toBe(voice)
+    }
+
+    const voiceState = await composition()
+    expect(voiceState.id).toBe(before.id)
+    expect(voiceState.frames).toEqual(before.frames)
+
+    const geo = await page.evaluate(() => {
+      const renderer = window.__vyraRenderer
+      renderer.pause()
+      renderer.draw(3)
+      return renderer.typeGeo.map((item) => ({
+        lane: item.lane,
+        box: item.box,
+        bandTop: item.bandTop,
+        bandBottom: item.bandBottom,
+        videoTop: item.videoTop,
+        videoBottom: item.videoBottom,
+        headlineTop: item.headlineTop,
+        headlineBottom: item.headlineBottom,
+        subtitleTop: item.subtitleTop,
+        subtitleBottom: item.subtitleBottom,
+      }))
+    })
+
+    expect(geo).toHaveLength(3)
+    for (const frame of geo) {
+      const top = -frame.box.h / 2
+      const bottom = frame.box.h / 2
+      // The film is centred in the card: equal bands, top and bottom.
+      expect(Math.abs(frame.bandTop - frame.bandBottom)).toBeLessThan(0.5)
+      // The words live in the matte, never on the film.
+      expect(frame.headlineTop).toBeGreaterThan(top)
+      expect(frame.headlineBottom).toBeLessThanOrEqual(frame.videoTop + 0.5)
+      expect(frame.subtitleTop).toBeGreaterThanOrEqual(frame.videoBottom - 0.5)
+      expect(frame.subtitleBottom).toBeLessThanOrEqual(bottom + 0.5)
+      // And both lines sit tight against it, not floating in the band.
+      const headlineGap = frame.videoTop - frame.headlineBottom
+      const subtitleGap = frame.subtitleTop - frame.videoBottom
+      expect(headlineGap).toBeGreaterThanOrEqual(0)
+      expect(headlineGap).toBeLessThan(frame.box.w * 0.06)
+      expect(subtitleGap).toBeGreaterThanOrEqual(-0.5)
+      expect(subtitleGap).toBeLessThan(frame.box.w * 0.06)
+    }
+  }
+
+  expect(await page.evaluate(() => window.__vyraRenderer.__qaStamp === 1)).toBe(true)
+})
+
+test('shows the footage in its own colour', async ({ page }) => {
+  test.setTimeout(120_000)
+  await openStudio(page)
+  await compose(page, { clipCount: 3 })
+
+  await expect(
+    page
+      .getByRole('group', { name: 'Grade and look' })
+      .getByRole('button', { name: /natural/i }),
+  ).toHaveAttribute('aria-pressed', 'true')
+
+  const stats = await page.evaluate(async () => {
+    const renderer = window.__vyraRenderer
+    renderer.pause()
+    await renderer.seekTo(3, { force: true })
+    renderer.draw(3)
+    await new Promise((resolve) => requestAnimationFrame(() => resolve()))
+    renderer.draw(3)
+
+    const ctx = renderer.canvas.getContext('2d')
+    let sum = 0
+    let max = 0
+    let count = 0
+    for (const { box } of renderer.frameBoxes(3)) {
+      const video = box.video
+      const w = Math.round(video.w * 0.7)
+      const h = Math.round(video.h * 0.7)
+      const x = Math.max(0, Math.round(video.cx - w / 2))
+      const y = Math.max(0, Math.round(video.cy - h / 2))
+      const data = ctx.getImageData(
+        x,
+        y,
+        Math.min(w, renderer.width - x),
+        Math.min(h, renderer.height - y),
+      ).data
+      for (let i = 0; i < data.length; i += 20) {
+        const r = data[i]
+        const g = data[i + 1]
+        const b = data[i + 2]
+        const high = Math.max(r, g, b)
+        const low = Math.min(r, g, b)
+        const saturation = high === 0 ? 0 : (high - low) / high
+        sum += saturation
+        max = Math.max(max, saturation)
+        count += 1
+      }
+    }
+    return { look: renderer.manifest.look, average: sum / count, max }
+  })
+
+  expect(stats.look).toBe('natural')
+  expect(stats.average).toBeGreaterThan(0.12)
+  expect(stats.max).toBeGreaterThan(0.35)
+})
+
+test('restores the draft after a reload', async ({ page }) => {
+  await openStudio(page)
+  await upload(page)
+  await fillBrief(page)
+  await page
+    .getByRole('group', { name: 'Headline style' })
+    .getByRole('button', { name: /monument/i })
+    .click()
+  await page
+    .getByRole('group', { name: 'Grade and look' })
+    .getByRole('button', { name: /silver/i })
+    .click()
+  await create(page)
+
+  await expect
+    .poll(
+      () =>
+        page.evaluate(
+          () =>
+            new Promise((resolve) => {
+              const request = indexedDB.open('vyra-studio')
+              request.onerror = () => resolve(false)
+              request.onsuccess = () => {
+                const db = request.result
+                if (!db.objectStoreNames.contains('session')) return resolve(false)
+                const get = db
+                  .transaction('session', 'readonly')
+                  .objectStore('session')
+                  .get('current')
+                get.onsuccess = () => resolve(Boolean(get.result?.manifest))
+                get.onerror = () => resolve(false)
+              }
+            }),
+        ),
+      { timeout: 15_000 },
+    )
+    .toBe(true)
+
+  page.once('dialog', (dialog) => dialog.accept())
+  await page.reload()
+  await page.getByRole('button', { name: /start a composition/i }).first().click()
+
+  await expect(page.getByText('COMPOSITION READY')).toBeVisible({ timeout: 60_000 })
+  await expect(page.getByText(HEADLINE).first()).toBeVisible()
+  await expect(page.getByText('16:9 / 1920×1080')).toBeVisible()
+  await expect(page.getByText('1 CLIPS')).toBeVisible()
+  await expect(
+    page
+      .getByRole('group', { name: 'Headline style' })
+      .getByRole('button', { name: /monument/i }),
+  ).toHaveAttribute('aria-pressed', 'true')
+  await expect
+    .poll(() => page.evaluate(() => window.__vyraRenderer?.manifest?.typeStyle))
+    .toBe('monument')
+  await expect(
+    page
+      .getByRole('group', { name: 'Grade and look' })
+      .getByRole('button', { name: /silver/i }),
+  ).toHaveAttribute('aria-pressed', 'true')
+  await expect
+    .poll(() => page.evaluate(() => window.__vyraRenderer?.manifest?.look))
+    .toBe('silver')
+})
+
+test('exports a real landscape MP4', async ({ page }) => {
+  test.setTimeout(300_000)
+  await openStudio(page)
+  await compose(page)
+
+  const downloadPromise = page.waitForEvent('download', { timeout: 240_000 })
+  await page.getByRole('button', { name: /export mp4/i }).click()
+  const download = await downloadPromise
+  const filePath = await download.path()
+  expect(filePath).toBeTruthy()
+
+  const buffer = fs.readFileSync(filePath)
+  expect(buffer.length).toBeGreaterThan(500_000)
+  expect(buffer.toString('utf8', 4, 8)).toBe('ftyp')
+  expect(readTkhdDimensions(buffer)).toEqual({ width: 1920, height: 1080 })
+
+  const duration = readMvhdDuration(buffer)
+  expect(duration).toBeGreaterThan(11.5)
+  expect(duration).toBeLessThan(12.5)
+})

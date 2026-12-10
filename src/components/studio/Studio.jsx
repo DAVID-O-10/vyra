@@ -1,0 +1,860 @@
+import { useEffect, useRef, useState } from 'react'
+import { ArrowRight, RotateCcw } from 'lucide-react'
+import { LIMITS } from '../../lib/constants'
+import { DEFAULT_FORMAT, resolveFormat } from '../../lib/formats'
+import {
+  clearDraft,
+  hydrateClips,
+  loadDraft,
+  saveDraftClips,
+  saveDraftSession,
+} from '../../lib/draft'
+import { buildComposition } from '../../engine/arrange'
+import { DEFAULT_LOOK, LOOKS, resolveLook } from '../../engine/looks'
+import {
+  DEFAULT_TYPE_STYLE,
+  TYPE_STYLES,
+  resolveTypeStyle,
+} from '../../engine/typography'
+import { analyzeClip, probeClip, releaseClip, validateFile } from '../../engine/probe'
+import { StudioHeader } from '../layout/StudioHeader'
+import { Button } from '../ui/Button'
+import { CornerTicks } from '../ui/CornerTicks'
+import { Field } from '../ui/Field'
+import { cx } from '../ui/cx'
+import { ClipStrip } from './ClipStrip'
+import { PreviewStage } from './PreviewStage'
+import { ProgressPanel } from './ProgressPanel'
+import { UploadZone } from './UploadZone'
+
+const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
+
+function TypeStylePicker({ value, onChange, disabled = false, compact = false }) {
+  return (
+    <div className="grid grid-cols-3 gap-2" role="group" aria-label="Headline style">
+      {TYPE_STYLES.map((style) => {
+        const active = style.id === value
+        return (
+          <button
+            key={style.id}
+            type="button"
+            onClick={() => onChange(style.id)}
+            disabled={disabled}
+            aria-pressed={active}
+            className={cx(
+              'group flex flex-col items-start border text-left transition-colors disabled:opacity-40',
+              compact ? 'gap-2 px-2.5 py-2' : 'gap-3 px-3 py-3',
+              active
+                ? 'border-cloud/45 bg-white/[0.045]'
+                : 'border-hairline hover:border-hairline-strong hover:bg-white/[0.02]',
+            )}
+          >
+            <span
+              className={cx(
+                'flex h-7 items-center leading-none',
+                style.id === 'terminal' ? 'font-mono text-[15px] font-bold' : 'font-display',
+                style.id === 'monument' && 'font-bold uppercase',
+                active ? 'text-cloud' : 'text-steel/70',
+              )}
+              style={{
+                letterSpacing:
+                  style.id === 'monument'
+                    ? '-0.05em'
+                    : style.id === 'terminal'
+                      ? '0.04em'
+                      : '-0.02em',
+              }}
+            >
+              {style.sample}
+            </span>
+            <span className="flex w-full items-baseline justify-between gap-2">
+              <span className={cx('mono-label', active ? 'text-cloud' : 'text-steel/80')}>
+                {style.label}
+              </span>
+              <span
+                className={cx(
+                  'h-[5px] w-[5px] shrink-0',
+                  active ? 'bg-signal' : 'bg-transparent',
+                )}
+              />
+            </span>
+            {!compact && (
+              <span className="mono-meta text-[9px] text-steel/45">{style.note}</span>
+            )}
+          </button>
+        )
+      })}
+    </div>
+  )
+}
+
+function LookPicker({ value, onChange, disabled = false, compact = false }) {
+  return (
+    <div className="grid grid-cols-3 gap-2" role="group" aria-label="Grade and look">
+      {LOOKS.map((look) => {
+        const active = look.id === value
+        return (
+          <button
+            key={look.id}
+            type="button"
+            onClick={() => onChange(look.id)}
+            disabled={disabled}
+            aria-pressed={active}
+            className={cx(
+              'group flex flex-col items-start border text-left transition-colors disabled:opacity-40',
+              compact ? 'gap-2 px-2.5 py-2' : 'gap-3 px-3 py-3',
+              active
+                ? 'border-cloud/45 bg-white/[0.045]'
+                : 'border-hairline hover:border-hairline-strong hover:bg-white/[0.02]',
+            )}
+          >
+            <span
+              className="block h-7 w-full border border-white/10"
+              style={{ background: look.swatch }}
+              aria-hidden="true"
+            />
+            <span className="flex w-full items-baseline justify-between gap-2">
+              <span className={cx('mono-label', active ? 'text-cloud' : 'text-steel/80')}>
+                {look.label}
+              </span>
+              <span
+                className={cx(
+                  'h-[5px] w-[5px] shrink-0',
+                  active ? 'bg-signal' : 'bg-transparent',
+                )}
+              />
+            </span>
+            {!compact && (
+              <span className="mono-meta text-[9px] text-steel/45">{look.note}</span>
+            )}
+          </button>
+        )
+      })}
+    </div>
+  )
+}
+
+function StageFrame({ format, children }) {
+  return (
+    <div className={cx('mx-auto w-full', format.wrapperClass, 'lg:max-w-none')}>
+      <div
+        className={cx(
+          'relative w-full overflow-hidden border border-hairline bg-[#07080e]',
+          format.stageClass,
+        )}
+        style={{ aspectRatio: format.aspect }}
+      >
+        {children}
+        <CornerTicks tone="strong" />
+      </div>
+    </div>
+  )
+}
+
+function IdleStage({ format }) {
+  return (
+    <>
+      <div className="absolute inset-0 stage-glow opacity-30" aria-hidden="true" />
+      <div className="absolute inset-0" aria-hidden="true">
+        {[
+          { left: '5%', top: '42%' },
+          { left: '30.5%', top: '31%' },
+          { left: '50%', top: '60%' },
+          { left: '69.5%', top: '32%' },
+          { left: '95%', top: '58%' },
+        ].map((card, index) => (
+          <div
+            key={card.left}
+            className="absolute aspect-[179/454] h-[55%] border border-cloud/[0.08]"
+            style={{
+              left: card.left,
+              top: card.top,
+              transform: 'translate(-50%, -50%)',
+              borderTopWidth: 0,
+              borderBottomWidth: 0,
+            }}
+          >
+            <span className="absolute left-[9%] top-[4%] h-px w-[20%] bg-cloud/15" />
+            <span className="absolute inset-x-0 top-[15%] bottom-[15%] border-y border-cloud/[0.07]" />
+            <span
+              className={cx(
+                'absolute bottom-[6%] left-[9%] h-[2px] w-[14%]',
+                index === 2 ? 'bg-signal/70' : 'bg-cloud/10',
+              )}
+            />
+          </div>
+        ))}
+      </div>
+
+      <div className="relative flex h-full flex-col items-center justify-center gap-5 px-6 text-center">
+        <span className="relative flex h-9 w-9 items-center justify-center">
+          <span className="absolute -left-px -top-px h-2.5 w-2.5 border-l border-t border-cloud/30" />
+          <span className="absolute -right-px -top-px h-2.5 w-2.5 border-r border-t border-cloud/30" />
+          <span className="absolute -bottom-px -left-px h-2.5 w-2.5 border-b border-l border-cloud/30" />
+          <span className="absolute -bottom-px -right-px h-2.5 w-2.5 border-b border-r border-cloud/30" />
+          <span className="h-1 w-1 bg-signal" />
+        </span>
+        <div className="max-w-[190px] border border-hairline bg-obsidian/80 px-4 py-3 backdrop-blur-[2px]">
+          <p className="mono-label text-steel/70">AWAITING FOOTAGE</p>
+          <p className="mono-meta mt-2 text-steel/40">ADD CLIPS TO BUILD A COMPOSITION</p>
+        </div>
+      </div>
+
+      <div className="mono-meta absolute inset-x-5 bottom-4 flex justify-between text-steel/30">
+        <span>{format.ratioLabel}</span>
+        <span>
+          {format.width}×{format.height} · FIVE PORTRAIT PLATES
+        </span>
+      </div>
+    </>
+  )
+}
+
+function ErrorStage({ errors, onRetry }) {
+  return (
+    <div className="relative flex h-full flex-col items-center justify-center gap-5 px-8 text-center">
+      <div className="absolute inset-0 stage-glow opacity-30" aria-hidden="true" />
+      <p className="mono-label text-danger">COMPOSITION FAILED</p>
+      <p className="max-w-[240px] text-[13px] leading-relaxed text-steel">
+        {errors[0] || 'Something interrupted the render. Your clips are still loaded.'}
+      </p>
+      <Button variant="ghost" size="sm" onClick={onRetry}>
+        Try again
+      </Button>
+      <div className="mono-meta absolute inset-x-5 bottom-4 flex justify-between text-steel/30">
+        <span>LOCAL</span>
+        <span>NO UPLOAD</span>
+      </div>
+    </div>
+  )
+}
+
+export function Studio() {
+  const [clips, setClips] = useState([])
+  const [headline, setHeadline] = useState('')
+  const [subtitle, setSubtitle] = useState('')
+  const [typeStyle, setTypeStyle] = useState(DEFAULT_TYPE_STYLE)
+  const [look, setLook] = useState(DEFAULT_LOOK)
+  const [status, setStatus] = useState('idle')
+  const [stageIndex, setStageIndex] = useState(0)
+  const [log, setLog] = useState('')
+  const [errors, setErrors] = useState([])
+  const [manifest, setManifest] = useState(null)
+  const [nonce, setNonce] = useState(0)
+  const [reading, setReading] = useState(false)
+  const [confirmReset, setConfirmReset] = useState(false)
+  const [draftState, setDraftState] = useState('restoring')
+  const [draftNote, setDraftNote] = useState('')
+
+  const clipsRef = useRef(clips)
+  const resetTimer = useRef(null)
+  const noteTimer = useRef(null)
+
+  useEffect(() => {
+    clipsRef.current = clips
+  }, [clips])
+
+  useEffect(
+    () => () => {
+      clipsRef.current.forEach(releaseClip)
+      if (resetTimer.current) clearTimeout(resetTimer.current)
+      if (noteTimer.current) clearTimeout(noteTimer.current)
+    },
+    [],
+  )
+
+  // Restore the last local draft once, before any autosave is allowed.
+  useEffect(() => {
+    let cancelled = false
+    loadDraft().then(({ clips: records, session }) => {
+      if (cancelled) return
+      const { clips: restored, missing } = hydrateClips(records)
+      if (restored.length) {
+        setClips(restored)
+        setDraftNote(
+          `DRAFT RESTORED · ${String(restored.length).padStart(2, '0')} CLIP${
+            restored.length === 1 ? '' : 'S'
+          }`,
+        )
+        if (noteTimer.current) clearTimeout(noteTimer.current)
+        noteTimer.current = setTimeout(() => setDraftNote(''), 7000)
+      }
+      if (session) {
+        setHeadline(session.headline ?? '')
+        setSubtitle(session.subtitle ?? '')
+        setTypeStyle(resolveTypeStyle(session.typeStyle))
+        setLook(resolveLook(session.look))
+        setNonce(session.nonce ?? 0)
+        if (
+          session.status === 'ready' &&
+          session.manifest?.frames?.length &&
+          restored.length > 0 &&
+          missing.length === 0
+        ) {
+          setManifest({
+            ...session.manifest,
+            typeStyle: resolveTypeStyle(
+              session.typeStyle ?? session.manifest.typeStyle,
+            ),
+            look: resolveLook(session.look ?? session.manifest.look),
+          })
+          setStatus('ready')
+        }
+      }
+      if (missing.length) {
+        setErrors([
+          `${missing.length} clip${missing.length === 1 ? '' : 's'} could not be restored (${missing.join(
+            ', ',
+          )}). Add ${missing.length === 1 ? 'it' : 'them'} again.`,
+        ])
+      }
+      setDraftState('ready')
+    })
+    return () => {
+      cancelled = true
+    }
+  }, [])
+
+  // Autosave clips (with blobs inside the draft budget) and the session.
+  useEffect(() => {
+    if (draftState !== 'ready') return undefined
+    const timer = setTimeout(() => saveDraftClips(clips), 600)
+    return () => clearTimeout(timer)
+  }, [clips, draftState])
+
+  useEffect(() => {
+    if (draftState !== 'ready' || status === 'working') return undefined
+    const timer = setTimeout(() => {
+      saveDraftSession({
+        headline,
+        subtitle,
+        typeStyle,
+        look,
+        nonce,
+        manifest,
+        status,
+        savedAt: Date.now(),
+      })
+    }, 600)
+    return () => clearTimeout(timer)
+  }, [headline, subtitle, typeStyle, look, nonce, manifest, status, draftState])
+
+  // Warn before losing a loaded session.
+  useEffect(() => {
+    if (!clips.length) return undefined
+    const handler = (event) => {
+      event.preventDefault()
+      event.returnValue = ''
+    }
+    window.addEventListener('beforeunload', handler)
+    return () => window.removeEventListener('beforeunload', handler)
+  }, [clips.length])
+
+  const format = resolveFormat(DEFAULT_FORMAT)
+  const activeTypeStyle =
+    TYPE_STYLES.find((style) => style.id === typeStyle) ?? TYPE_STYLES[0]
+  const activeLook = LOOKS.find((item) => item.id === look) ?? LOOKS[0]
+  const working = status === 'working'
+  const ready = status === 'ready'
+  const canCreate = clips.length > 0 && headline.trim().length > 0 && !working
+
+  const handleFiles = async (files) => {
+    if (working || reading) return
+    const room = LIMITS.maxClips - clips.length
+    if (room <= 0) {
+      setErrors([`Limit of ${LIMITS.maxClips} clips reached. Remove one to add another.`])
+      return
+    }
+
+    setReading(true)
+    setErrors([])
+    setManifest(null)
+    if (status === 'ready') setStatus('idle')
+
+    const nextErrors = []
+    if (files.length > room) {
+      nextErrors.push(`Only ${room} more clip${room === 1 ? '' : 's'} can be added.`)
+    }
+
+    const results = await Promise.all(
+      files.slice(0, room).map(async (file) => {
+        const invalid = validateFile(file, 0)
+        if (invalid) return { error: `${file.name} — ${invalid}` }
+        try {
+          return { clip: await probeClip(file) }
+        } catch (cause) {
+          return {
+            error: `${file.name} — ${cause instanceof Error ? cause.message : 'Could not be read.'}`,
+          }
+        }
+      }),
+    )
+
+    const added = results.filter((result) => result.clip).map((result) => result.clip)
+    results.forEach((result) => {
+      if (result.error) nextErrors.push(result.error)
+    })
+
+    if (added.length) setClips((previous) => [...previous, ...added])
+    setErrors(nextErrors)
+    setReading(false)
+  }
+
+  const handleRemove = (id) => {
+    if (working) return
+    const clip = clips.find((item) => item.id === id)
+    if (clip) releaseClip(clip)
+    setClips((previous) => previous.filter((item) => item.id !== id))
+    setManifest(null)
+    setStatus('idle')
+  }
+
+  const handleCreate = async () => {
+    if (!canCreate) return
+    setErrors([])
+    setDraftNote('')
+    setStatus('working')
+    setManifest(null)
+    setStageIndex(0)
+    setLog(`SAMPLING ${String(clips.length).padStart(2, '0')} CLIPS…`)
+
+    try {
+      await wait(60)
+      const analysed = await Promise.all(
+        clips.map(async (clip) => ({ ...clip, ...(await analyzeClip(clip)) })),
+      )
+      setClips(analysed)
+      const scored = analysed.filter((clip) => clip.analysed).length
+      setStageIndex(1)
+      setLog(`${String(scored).padStart(2, '0')}/${String(analysed.length).padStart(2, '0')} CLIPS SCORED`)
+      await wait(420)
+
+      const composition = buildComposition({
+        clips: analysed,
+        headline,
+        subtitle,
+        nonce,
+        typeStyle,
+        look,
+      })
+      setStageIndex(2)
+      setLog(
+        `${String(composition.frameCount).padStart(2, '0')} FRAMES · ${String(
+          composition.swaps,
+        ).padStart(2, '0')} SWAPS · ${resolveFormat(DEFAULT_FORMAT).ratioLabel}`,
+      )
+      await wait(480)
+
+      setStageIndex(3)
+      setLog(`LOADING TEXTURES · ${composition.formatLabel}`)
+      setManifest(composition)
+    } catch (cause) {
+      setStatus('error')
+      setErrors([cause instanceof Error ? cause.message : 'The composition could not be built.'])
+    }
+  }
+
+  const handleReshuffle = () => {
+    if (!manifest || working) return
+    const next = nonce + 1
+    setNonce(next)
+    setManifest(
+      buildComposition({
+        clips,
+        headline,
+        subtitle,
+        nonce: next,
+        typeStyle,
+        look,
+      }),
+    )
+  }
+
+  const handleTypeStyleChange = (nextId) => {
+    if (working) return
+    const next = resolveTypeStyle(nextId)
+    if (next === typeStyle) return
+    setTypeStyle(next)
+    if (manifest && clips.length) {
+      setManifest(
+        buildComposition({
+          clips,
+          headline,
+          subtitle,
+          nonce,
+          typeStyle: next,
+          look,
+        }),
+      )
+    }
+  }
+
+  const handleLookChange = (nextId) => {
+    if (working) return
+    const next = resolveLook(nextId)
+    if (next === look) return
+    setLook(next)
+    if (manifest && clips.length) {
+      setManifest(
+        buildComposition({
+          clips,
+          headline,
+          subtitle,
+          nonce,
+          typeStyle,
+          look: next,
+        }),
+      )
+    }
+  }
+
+  const handlePrepared = () => {
+    setStatus('ready')
+    setLog('')
+  }
+
+  const handleEdit = () => {
+    setManifest(null)
+    setStatus('idle')
+    setStageIndex(0)
+    setLog('')
+  }
+
+  const handleReset = () => {
+    if (!confirmReset) {
+      setConfirmReset(true)
+      if (resetTimer.current) clearTimeout(resetTimer.current)
+      resetTimer.current = setTimeout(() => setConfirmReset(false), 3000)
+      return
+    }
+    if (resetTimer.current) clearTimeout(resetTimer.current)
+    setConfirmReset(false)
+    clipsRef.current.forEach(releaseClip)
+    clearDraft()
+    setClips([])
+    setHeadline('')
+    setSubtitle('')
+    setTypeStyle(DEFAULT_TYPE_STYLE)
+    setLook(DEFAULT_LOOK)
+    setManifest(null)
+    setErrors([])
+    setStatus('idle')
+    setStageIndex(0)
+    setLog('')
+    setNonce(0)
+    setDraftNote('')
+  }
+
+  return (
+    <div className="relative min-h-[100dvh] bg-obsidian">
+      <StudioHeader status={status} />
+
+      <main className="mx-auto max-w-[1440px] px-5 pb-16 pt-7 lg:px-10 lg:pt-9">
+        <div className="mb-7 flex items-end justify-between gap-6">
+          <div>
+            <h1 className="font-display text-[22px] font-medium tracking-[-0.02em] text-cloud">
+              Create a cinematic composition
+            </h1>
+            <p className="mono-meta mt-2 text-steel/50">
+              UPLOAD · WORDS · ONE AUTOMATED PASS
+            </p>
+            {draftNote && (
+              <p className="mono-meta mt-2 text-signal/80">{draftNote}</p>
+            )}
+          </div>
+          <span className="mono-meta hidden shrink-0 text-steel/40 md:block">
+            {ready ? 'COMPOSITION READY' : working ? 'PROCESSING' : 'NEW SESSION'}
+          </span>
+        </div>
+
+        <div className="grid gap-10 lg:grid-cols-12 lg:gap-12">
+          <div className="lg:col-span-5 xl:col-span-4">
+            <div className="lg:sticky lg:top-[84px]">
+              {ready && manifest ? (
+                <>
+                  <div className="border border-hairline">
+                    <div className="flex items-center justify-between border-b border-hairline px-4 py-2.5">
+                      <span className="mono-label text-steel/70">BRIEF</span>
+                      <span className="mono-meta text-steel/40">
+                        {format.ratioLabel} · {String(manifest.frameCount).padStart(2, '0')}{' '}
+                        FRAMES · {manifest.duration}S
+                      </span>
+                    </div>
+                    <div className="px-4 py-5">
+                      <p className="font-display text-[21px] leading-[1.1] tracking-[-0.02em] text-cloud">
+                        {headline}
+                      </p>
+                      {subtitle && (
+                        <p className="mono-meta mt-3 leading-relaxed text-steel">
+                          {subtitle.toUpperCase()}
+                        </p>
+                      )}
+                      <p className="mono-meta mt-5 text-steel/45">
+                        {clips.length} CLIPS · {String(manifest.swaps).padStart(2, '0')} SWAPS
+                      </p>
+                    </div>
+                    <div className="flex border-t border-hairline">
+                      <button
+                        type="button"
+                        onClick={handleEdit}
+                        className="mono-label flex-1 px-4 py-3 text-left text-steel transition-colors hover:text-cloud"
+                      >
+                        EDIT BRIEF
+                      </button>
+                      <button
+                        type="button"
+                        onClick={handleReset}
+                        className="mono-label border-l border-hairline px-4 py-3 text-steel transition-colors hover:text-cloud"
+                      >
+                        {confirmReset ? 'CONFIRM?' : 'START OVER'}
+                      </button>
+                    </div>
+                  </div>
+
+                  <div className="mt-9">
+                    <div className="flex items-baseline justify-between border-b border-hairline pb-3">
+                      <span className="mono-label text-steel">TYPE</span>
+                      <span className="mono-meta text-steel/40">RESTYLES</span>
+                    </div>
+                    <div className="mt-4">
+                      <TypeStylePicker
+                        value={typeStyle}
+                        onChange={handleTypeStyleChange}
+                        disabled={working}
+                        compact
+                      />
+                    </div>
+                  </div>
+
+                  <div className="mt-9">
+                    <div className="flex items-baseline justify-between border-b border-hairline pb-3">
+                      <span className="mono-label text-steel">LOOK</span>
+                      <span className="mono-meta text-steel/40">FILTERS</span>
+                    </div>
+                    <div className="mt-4">
+                      <LookPicker
+                        value={look}
+                        onChange={handleLookChange}
+                        disabled={working}
+                        compact
+                      />
+                    </div>
+                  </div>
+
+                  <div className="mt-9">
+                    <div className="flex items-baseline justify-between border-b border-hairline pb-3">
+                      <span className="mono-label text-steel">TECHNICAL</span>
+                      <span className="mono-meta text-steel/40">AUTO</span>
+                    </div>
+                    <dl className="mt-1">
+                      {[
+                        ['FORMAT', `${manifest.formatLabel} / ${manifest.width}×${manifest.height}`],
+                        ['TYPE', activeTypeStyle.label],
+                        ['LOOK', activeLook.label],
+                        ['STAGE', 'FRAMES ON BLACK'],
+                        ['MOTION', 'CLIP-LED DRIFT'],
+                        ['FRAMES', String(manifest.frameCount).padStart(2, '0')],
+                        [
+                          'SWAPS',
+                          `${String(manifest.swaps ?? 0).padStart(2, '0')} ${
+                            manifest.swaps === 1 ? 'HANDOVER' : 'HANDOVERS'
+                          }`,
+                        ],
+                        ['OUTPUT', `${manifest.fps} FPS / ${manifest.duration}S`],
+                      ].map(([label, value]) => (
+                        <div
+                          key={label}
+                          className="flex items-baseline justify-between gap-4 border-b border-white/[0.06] py-2.5"
+                        >
+                          <dt className="mono-meta shrink-0 text-steel/50">{label}</dt>
+                          <dd className="mono-meta truncate uppercase tracking-[0.14em] text-cloud/80">
+                            {value}
+                          </dd>
+                        </div>
+                      ))}
+                    </dl>
+                    <p className="mono-meta mt-4 text-steel/35">
+                      SILENT MASTER · RENDERED AND EXPORTED LOCALLY
+                    </p>
+                  </div>
+                </>
+              ) : (
+                <>
+                  <div className="flex items-baseline justify-between border-b border-hairline pb-3">
+                    <h2 className="mono-label text-steel">01 — FOOTAGE</h2>
+                    <span className="mono-meta text-steel/50">
+                      {String(clips.length).padStart(2, '0')}/{LIMITS.maxClips}
+                    </span>
+                  </div>
+
+                  <div className="mt-4">
+                    <UploadZone
+                      onFiles={handleFiles}
+                      disabled={working || reading}
+                      reading={reading}
+                      count={clips.length}
+                    />
+                    <ClipStrip clips={clips} onRemove={handleRemove} disabled={working} />
+                  </div>
+
+                  <div className="mt-9 flex items-baseline justify-between border-b border-hairline pb-3">
+                    <h2 className="mono-label text-steel">02 — WORDS</h2>
+                    <span className="mono-meta text-steel/40">TWO LINES</span>
+                  </div>
+
+                  <div className="mt-5 space-y-7">
+                    <Field
+                      label="HEADLINE / TOP"
+                      value={headline}
+                      onChange={setHeadline}
+                      maxLength={LIMITS.headlineMax}
+                      placeholder="Your headline"
+                      font="display"
+                      disabled={working}
+                      hint="Set tight above the film, in the top band of every card."
+                    />
+                    <Field
+                      label="SUPPORTING / BOTTOM"
+                      value={subtitle}
+                      onChange={setSubtitle}
+                      maxLength={LIMITS.subtitleMax}
+                      placeholder="Supporting text along the lower edge"
+                      disabled={working}
+                      hint="Set tight below the film, in the bottom band of every card."
+                    />
+                  </div>
+
+                  <div className="mt-9 flex items-baseline justify-between border-b border-hairline pb-3">
+                    <h2 className="mono-label text-steel">03 — TYPE</h2>
+                    <span className="mono-meta text-steel/40">HEADLINE VOICE</span>
+                  </div>
+
+                  <div className="mt-4">
+                    <TypeStylePicker
+                      value={typeStyle}
+                      onChange={handleTypeStyleChange}
+                      disabled={working}
+                    />
+                    <p className="mono-meta mt-2.5 text-[9px] text-steel/40">
+                      {activeTypeStyle.note.toUpperCase()} · LINES ARRIVE IN SEQUENCE
+                    </p>
+                  </div>
+
+                  <div className="mt-9 flex items-baseline justify-between border-b border-hairline pb-3">
+                    <h2 className="mono-label text-steel">04 — LOOK</h2>
+                    <span className="mono-meta text-steel/40">FILM FILTER</span>
+                  </div>
+
+                  <div className="mt-4">
+                    <LookPicker
+                      value={look}
+                      onChange={handleLookChange}
+                      disabled={working}
+                    />
+                    <p className="mono-meta mt-2.5 text-[9px] text-steel/40">
+                      {activeLook.note.toUpperCase()} · NATURAL SHOWS THE CLIP AS SHOT
+                    </p>
+                  </div>
+
+                  {errors.length > 0 && (
+                    <div role="alert" className="mt-5 space-y-1.5 border-l border-danger/60 pl-3">
+                      {errors.map((message) => (
+                        <p key={message} className="mono-meta text-danger">
+                          {message}
+                        </p>
+                      ))}
+                    </div>
+                  )}
+
+                  <Button
+                    size="lg"
+                    className="mt-7 w-full"
+                    onClick={handleCreate}
+                    disabled={!canCreate}
+                  >
+                    {working ? (
+                      <>
+                        <span className="anim-pulse h-1.5 w-1.5 bg-obsidian" />
+                        Composing
+                      </>
+                    ) : (
+                      <>
+                        Create my masterpiece
+                        <ArrowRight
+                          className="h-4 w-4 transition-transform duration-200 group-hover:translate-x-0.5"
+                          strokeWidth={1.5}
+                        />
+                      </>
+                    )}
+                  </Button>
+
+                  <div className="mt-3 flex items-center justify-between">
+                    <span className="mono-meta text-[9px] text-steel/40">
+                      NOTHING IS UPLOADED
+                    </span>
+                    {clips.length > 0 && (
+                      <button
+                        type="button"
+                        onClick={handleReset}
+                        disabled={working}
+                        className="mono-label flex items-center gap-1.5 text-steel/60 transition-colors hover:text-cloud disabled:opacity-40"
+                      >
+                        <RotateCcw className="h-3 w-3" strokeWidth={1.5} />
+                        {confirmReset ? 'CONFIRM?' : 'START OVER'}
+                      </button>
+                    )}
+                  </div>
+                </>
+              )}
+            </div>
+          </div>
+
+          <div className="lg:col-span-7 xl:col-span-8">
+            {manifest ? (
+              <PreviewStage
+                key={manifest.id}
+                manifest={manifest}
+                clips={clips}
+                onReshuffle={handleReshuffle}
+                onPrepared={handlePrepared}
+              />
+            ) : status === 'working' ? (
+              <div className={cx('mx-auto w-full', format.wrapperClass, 'lg:max-w-none')}>
+                <div className="mb-3 flex items-center justify-between">
+                  <span className="mono-label text-steel/70">PREVIEW</span>
+                  <span className="mono-meta text-steel/50">
+                    BUILDING · {format.ratioLabel}
+                  </span>
+                </div>
+                <StageFrame format={format}>
+                  <ProgressPanel
+                    stageIndex={stageIndex}
+                    log={log}
+                    formatLabel={format.ratioLabel}
+                  />
+                </StageFrame>
+              </div>
+            ) : status === 'error' ? (
+              <StageFrame format={format}>
+                <ErrorStage errors={errors} onRetry={handleCreate} />
+              </StageFrame>
+            ) : (
+              <div className={cx('mx-auto w-full', format.wrapperClass, 'lg:max-w-none')}>
+                <div className="mb-3 flex items-center justify-between">
+                  <span className="mono-label text-steel/70">PREVIEW</span>
+                  <span className="mono-meta text-steel/50">IDLE · {format.ratioLabel}</span>
+                </div>
+                <StageFrame format={format}>
+                  <IdleStage format={format} />
+                </StageFrame>
+                <p className="mono-meta mt-3 text-center text-steel/40">
+                  THE COMPOSITION APPEARS HERE AFTER CREATE
+                </p>
+              </div>
+            )}
+          </div>
+        </div>
+      </main>
+    </div>
+  )
+}
