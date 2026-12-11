@@ -1,0 +1,416 @@
+
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>See Yourself Through Our Lens</title>
+
+<style>
+  * { box-sizing: border-box; }
+
+  body {
+    margin: 0;
+    background: #090d18;
+    color: white;
+    font-family: Arial, sans-serif;
+    min-height: 100vh;
+    padding: 30px;
+  }
+
+  header {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    margin-bottom: 30px;
+  }
+
+  button {
+    padding: 12px 20px;
+    border: 0;
+    border-radius: 8px;
+    cursor: pointer;
+    font-weight: bold;
+    margin-right: 8px;
+  }
+
+  .start { background: #38bdf8; color: #06111c; }
+  .stop { background: #ef4444; color: white; }
+
+  #gallery {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: center;
+    align-items: center;
+    gap: 22px;
+    min-height: 65vh;
+  }
+
+  .portrait {
+    width: 190px;
+    padding: 8px;
+    background: linear-gradient(145deg, #263957, #101827);
+    border: 1px solid #526783;
+    border-radius: 16px;
+    box-shadow: 0 15px 35px #0009;
+    animation: float 3s ease-in-out infinite;
+  }
+
+  .portrait canvas {
+    width: 100%;
+    display: block;
+    aspect-ratio: 4 / 5;
+    object-fit: cover;
+    border-radius: 10px;
+    background: #172238;
+  }
+
+  @keyframes float {
+    0%, 100% { transform: translateY(0); }
+    50% { transform: translateY(-9px); }
+  }
+
+  #source {
+    display: block;
+    width: 100%;
+    height: 100%;
+    object-fit: fill;
+  }
+
+  .preview-section {
+    width: min(100%, 1100px);
+    margin: 0 auto 28px;
+  }
+
+  .preview-section h3 {
+    margin: 0 0 10px;
+  }
+
+  #preview {
+    position: relative;
+    max-width: 100%;
+    margin: 0 auto;
+    overflow: hidden;
+    background: #000;
+    border: 1px solid #334155;
+    border-radius: 12px;
+  }
+
+  #overlay {
+    position: absolute;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    pointer-events: none;
+  }
+
+  #status { color: #94a3b8; }
+  button:disabled { cursor: not-allowed; opacity: 0.6; }
+
+  @media (max-width: 600px) {
+    body { padding: 18px; }
+
+    header {
+      align-items: flex-start;
+      flex-direction: column;
+      gap: 12px;
+    }
+  }
+</style>
+</head>
+
+<body>
+
+<header>
+  <div>
+    <h2>SEE YOURSELF THROUGH OUR LENS</h2>
+    <p id="status">AI engine not started</p>
+  </div>
+
+  <div>
+    <button class="start" id="start">Capture Window</button>
+    <button class="stop" id="stop">Stop</button>
+  </div>
+</header>
+
+<section class="preview-section" aria-label="Live face detection">
+  <h3>Live face detection</h3>
+  <div id="preview" hidden>
+    <video id="source" autoplay muted playsinline></video>
+    <canvas id="overlay" aria-hidden="true"></canvas>
+  </div>
+</section>
+
+<main id="gallery"></main>
+
+<script type="module">
+import {
+  FaceDetector,
+  FilesetResolver
+} from "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@1.3.0";
+
+const video = document.getElementById("source");
+const gallery = document.getElementById("gallery");
+const status = document.getElementById("status");
+const preview = document.getElementById("preview");
+const overlay = document.getElementById("overlay");
+const overlayContext = overlay.getContext("2d");
+const startButton = document.getElementById("start");
+const stopButton = document.getElementById("stop");
+
+let stream = null;
+let detector = null;
+let running = false;
+let lastDetection = 0;
+let lastReportedFaceCount = -1;
+let captureRequest = 0;
+let cards = [];
+
+async function startCapture() {
+  if (stream || running) return;
+
+  const requestId = ++captureRequest;
+  startButton.disabled = true;
+  stopButton.disabled = false;
+  status.textContent = "Select a window to capture...";
+
+  try {
+    // Ask the user to select an application window.
+    const capturedStream = await navigator.mediaDevices.getDisplayMedia({
+      video: {
+        displaySurface: "window",
+        frameRate: { ideal: 30 }
+      },
+      audio: false
+    });
+
+    if (requestId !== captureRequest) {
+      capturedStream.getTracks().forEach(track => track.stop());
+      return;
+    }
+
+    stream = capturedStream;
+    video.srcObject = capturedStream;
+    capturedStream.getVideoTracks()[0].addEventListener("ended", () => {
+      if (stream === capturedStream) stopCapture();
+    });
+    await video.play();
+    if (requestId !== captureRequest) return;
+
+    status.textContent = "Loading AI face detector...";
+
+    // Load MediaPipe.
+    const vision = await FilesetResolver.forVisionTasks(
+      "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@1.3.0/wasm"
+    );
+
+    const loadedDetector = await FaceDetector.createFromOptions(vision, {
+      baseOptions: {
+        modelAssetPath:
+          "https://storage.googleapis.com/mediapipe-models/face_detector/blaze_face_full_range/float16/1/blaze_face_full_range.tflite"
+      },
+      runningMode: "VIDEO",
+      minDetectionConfidence: 0.35
+    });
+
+    if (requestId !== captureRequest) {
+      loadedDetector.close();
+      return;
+    }
+
+    detector = loadedDetector;
+    preview.hidden = false;
+    updatePreviewSize();
+    running = true;
+    status.textContent = "Live detection active";
+
+    requestAnimationFrame(processFrame);
+
+  } catch (error) {
+    if (requestId !== captureRequest) return;
+    console.error(error);
+    stopCapture();
+    status.textContent = "Unable to start: " + error.message;
+  }
+}
+
+function createCard() {
+  const card = document.createElement("div");
+  card.className = "portrait";
+
+  const canvas = document.createElement("canvas");
+  canvas.width = 320;
+  canvas.height = 400;
+
+  card.appendChild(canvas);
+  gallery.appendChild(card);
+
+  return {
+    card,
+    canvas,
+    ctx: canvas.getContext("2d")
+  };
+}
+
+function processFrame(timestamp) {
+  if (!running) return;
+
+  requestAnimationFrame(processFrame);
+
+  // Run AI approximately 10 times per second.
+  if (timestamp - lastDetection < 100) return;
+  lastDetection = timestamp;
+
+  if (!detector || !video.videoWidth) return;
+
+  let result;
+  try {
+    result = detector.detectForVideo(video, timestamp);
+  } catch (error) {
+    console.error(error);
+    stopCapture();
+    status.textContent = "Detection error: " + error.message;
+    return;
+  }
+
+  const faces = result.detections;
+  drawDetections(faces);
+
+  if (faces.length !== lastReportedFaceCount) {
+    console.log("Faces detected:", faces.length);
+    faces.forEach((face, index) => {
+      console.log(`Face ${index + 1}:`, face.boundingBox);
+    });
+    lastReportedFaceCount = faces.length;
+  }
+
+  // Create or remove portrait cards as needed.
+  while (cards.length < faces.length) {
+    cards.push(createCard());
+  }
+
+  while (cards.length > faces.length) {
+    const old = cards.pop();
+    old.card.remove();
+  }
+
+  faces.forEach((face, index) => {
+    const box = face.boundingBox;
+    if (!box) return;
+
+    // Expand the face crop to include some head space.
+    const cropW = Math.max(box.width * 1.7, box.height * 1.3);
+    const cropH = cropW / 0.8;
+
+    const centerX = box.originX + box.width / 2;
+    const centerY = box.originY + box.height * 0.48;
+
+    let sx = centerX - cropW / 2;
+    let sy = centerY - cropH / 2;
+
+    sx = Math.max(0, Math.min(sx, video.videoWidth - cropW));
+    sy = Math.max(0, Math.min(sy, video.videoHeight - cropH));
+
+    const sw = Math.min(cropW, video.videoWidth - sx);
+    const sh = Math.min(cropH, video.videoHeight - sy);
+
+    const { ctx, canvas } = cards[index];
+
+    ctx.clearRect(0, 0, canvas.width, canvas.height);
+
+    ctx.drawImage(
+      video,
+      sx, sy, sw, sh,
+      0, 0, canvas.width, canvas.height
+    );
+  });
+
+  status.textContent =
+    `Live detection active · ${faces.length} face(s) detected`;
+}
+
+function updatePreviewSize() {
+  if (!video.videoWidth || !video.videoHeight) return;
+
+  const maxWidth = preview.parentElement.clientWidth;
+  const maxHeight = window.innerHeight * 0.55;
+  const scale = Math.min(
+    maxWidth / video.videoWidth,
+    maxHeight / video.videoHeight
+  );
+  const width = Math.round(video.videoWidth * scale);
+  const height = Math.round(video.videoHeight * scale);
+
+  preview.style.width = `${width}px`;
+  preview.style.height = `${height}px`;
+
+  if (overlay.width !== video.videoWidth || overlay.height !== video.videoHeight) {
+    overlay.width = video.videoWidth;
+    overlay.height = video.videoHeight;
+  }
+}
+
+function drawDetections(faces) {
+  overlayContext.clearRect(0, 0, overlay.width, overlay.height);
+  overlayContext.lineWidth = Math.max(2, video.videoWidth / 640 * 2);
+  overlayContext.font = `${Math.max(14, video.videoWidth / 80)}px Arial`;
+
+  faces.forEach((face, index) => {
+    const box = face.boundingBox;
+    if (!box) return;
+
+    const x = Math.max(0, box.originX);
+    const y = Math.max(0, box.originY);
+    const right = Math.min(video.videoWidth, box.originX + box.width);
+    const bottom = Math.min(video.videoHeight, box.originY + box.height);
+    if (right <= x || bottom <= y) return;
+
+    overlayContext.strokeStyle = "#22c55e";
+    overlayContext.strokeRect(x, y, right - x, bottom - y);
+
+    const label = `Face ${index + 1}`;
+    const labelY = Math.max(0, y - overlayContext.lineWidth - 24);
+    const labelWidth = overlayContext.measureText(label).width + 12;
+    overlayContext.fillStyle = "#22c55e";
+    overlayContext.fillRect(x, labelY, labelWidth, 24);
+    overlayContext.fillStyle = "#052e16";
+    overlayContext.fillText(label, x + 6, labelY + 18);
+  });
+}
+
+function stopCapture() {
+  captureRequest++;
+  running = false;
+  startButton.disabled = false;
+  stopButton.disabled = true;
+
+  if (stream) {
+    stream.getTracks().forEach(track => track.stop());
+    stream = null;
+  }
+
+  video.srcObject = null;
+  preview.hidden = true;
+  overlayContext.clearRect(0, 0, overlay.width, overlay.height);
+  lastReportedFaceCount = -1;
+
+  if (detector) {
+    detector.close();
+    detector = null;
+  }
+
+  cards.forEach(item => item.card.remove());
+  cards = [];
+
+  status.textContent = "Capture stopped";
+}
+
+window.addEventListener("resize", updatePreviewSize);
+
+startButton.addEventListener("click", startCapture);
+stopButton.addEventListener("click", stopCapture);
+stopButton.disabled = true;
+
+</script>
+</body>
+</html>
