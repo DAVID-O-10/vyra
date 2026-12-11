@@ -2,6 +2,7 @@ import { lazy, Suspense, useEffect, useState } from 'react'
 import { Hero } from './components/brand/Hero'
 import { BrandMark } from './components/brand/BrandMark'
 import { ErrorBoundary } from './components/ui/ErrorBoundary'
+import { OutputWindow } from './components/studio/OutputWindow'
 
 const Studio = lazy(() =>
   import('./components/studio/Studio').then((module) => ({ default: module.Studio })),
@@ -21,10 +22,13 @@ function StudioBoot() {
 
 export default function App() {
   const [view, setView] = useState('landing')
+  const isOutputWindow = new URLSearchParams(window.location.search).get('output') === '1'
 
   useEffect(() => {
-    window.scrollTo(0, 0)
-  }, [view])
+    if (!isOutputWindow) window.scrollTo(0, 0)
+  }, [isOutputWindow, view])
+
+  if (isOutputWindow) return <OutputWindow />
 
   return (
     <div className="relative min-h-[100dvh] bg-obsidian text-cloud">

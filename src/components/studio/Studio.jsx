@@ -1,5 +1,5 @@
-import { useEffect, useRef, useState } from 'react'
-import { ArrowRight, RotateCcw } from 'lucide-react'
+import { useCallback, useEffect, useRef, useState } from 'react'
+import { ArrowRight, ExternalLink, MonitorPlay, RotateCcw, Square, X } from 'lucide-react'
 import { LIMITS } from '../../lib/constants'
 import { DEFAULT_FORMAT, resolveFormat } from '../../lib/formats'
 import {
@@ -24,9 +24,11 @@ import { CornerTicks } from '../ui/CornerTicks'
 import { Field } from '../ui/Field'
 import { cx } from '../ui/cx'
 import { ClipStrip } from './ClipStrip'
+import { LiveFaceStage, LiveModeControls } from './LiveFaceCapture'
 import { PreviewStage } from './PreviewStage'
 import { ProgressPanel } from './ProgressPanel'
 import { UploadZone } from './UploadZone'
+import { useLiveFaceCapture } from './useLiveFaceCapture'
 
 const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
 
@@ -246,14 +248,110 @@ export function Studio() {
   const [confirmReset, setConfirmReset] = useState(false)
   const [draftState, setDraftState] = useState('restoring')
   const [draftNote, setDraftNote] = useState('')
+  const [liveModalOpen, setLiveModalOpen] = useState(false)
+  const [liveMargin, setLiveMargin] = useState(1.7)
+  const [liveCopies, setLiveCopies] = useState(1)
+  const [previewPlayback, setPreviewPlayback] = useState({ time: 0, playing: false })
+  const [outputOpen, setOutputOpen] = useState(false)
+  const [outputError, setOutputError] = useState('')
+  const [outputChannelName] = useState(
+    () => `vyra-output-${Date.now()}-${Math.random().toString(36).slice(2)}`,
+  )
+  const liveCapture = useLiveFaceCapture()
+  const { stopCapture } = liveCapture
 
   const clipsRef = useRef(clips)
   const resetTimer = useRef(null)
   const noteTimer = useRef(null)
+  const outputWindowRef = useRef(null)
+  const outputChannelRef = useRef(null)
+  const outputFramesRef = useRef([])
+  const outputStateRef = useRef(null)
+
+  const handleOutputFrames = useCallback((frames) => {
+    outputFramesRef.current = frames
+    const popup = outputWindowRef.current
+    if (popup && !popup.closed) {
+      outputChannelRef.current?.postMessage({ type: 'live-frames', frames })
+    }
+  }, [])
+
+  const handlePlaybackState = useCallback((nextState) => {
+    setPreviewPlayback(nextState)
+  }, [])
 
   useEffect(() => {
     clipsRef.current = clips
   }, [clips])
+
+  useEffect(() => {
+    if (!('BroadcastChannel' in window)) return undefined
+
+    const channel = new BroadcastChannel(outputChannelName)
+    outputChannelRef.current = channel
+    channel.onmessage = ({ data }) => {
+      if (data?.type !== 'request') return
+      const payload = { ...outputStateRef.current, sentAt: Date.now() }
+      outputStateRef.current = payload
+      channel.postMessage({ type: 'state', payload })
+      channel.postMessage({ type: 'live-frames', frames: outputFramesRef.current })
+    }
+
+    return () => {
+      channel.close()
+      outputChannelRef.current = null
+      const popup = outputWindowRef.current
+      if (popup && !popup.closed) popup.close()
+    }
+  }, [outputChannelName])
+
+  useEffect(() => {
+    const payload = {
+      mode: liveCapture.phase === 'active' ? 'live' : manifest ? 'composition' : 'idle',
+      manifest,
+      sources: clips.map((clip) => ({ id: clip.id, src: clip.src })),
+      time: previewPlayback.time,
+      playing: previewPlayback.playing,
+      sentAt: Date.now(),
+      headline,
+      subtitle,
+      typeStyle,
+      look,
+      margin: liveMargin,
+      copies: liveCopies,
+      format: manifest?.format ?? DEFAULT_FORMAT,
+    }
+    outputStateRef.current = payload
+    outputChannelRef.current?.postMessage({
+      type: 'state',
+      payload,
+    })
+  }, [
+    clips,
+    headline,
+    liveCapture.phase,
+    liveCopies,
+    liveMargin,
+    look,
+    manifest,
+    outputChannelName,
+    previewPlayback,
+    subtitle,
+    typeStyle,
+  ])
+
+  useEffect(() => {
+    if (!liveModalOpen) return undefined
+
+    const handleKeyDown = (event) => {
+      if (event.key === 'Escape') {
+        stopCapture()
+        setLiveModalOpen(false)
+      }
+    }
+    window.addEventListener('keydown', handleKeyDown)
+    return () => window.removeEventListener('keydown', handleKeyDown)
+  }, [liveModalOpen, stopCapture])
 
   useEffect(
     () => () => {
@@ -358,6 +456,55 @@ export function Studio() {
   const working = status === 'working'
   const ready = status === 'ready'
   const canCreate = clips.length > 0 && headline.trim().length > 0 && !working
+  const outputFramesHandler =
+    outputOpen && outputWindowRef.current && !outputWindowRef.current.closed
+      ? handleOutputFrames
+      : undefined
+  const closeLiveModal = () => {
+    stopCapture()
+    setLiveModalOpen(false)
+  }
+
+  const handleOpenOutput = () => {
+    if (!('BroadcastChannel' in window)) {
+      setOutputError('Live output windows are not supported in this browser.')
+      return
+    }
+
+    const current = outputWindowRef.current
+    if (current && !current.closed) {
+      current.focus()
+      return
+    }
+
+    const url = new URL(window.location.href)
+    url.searchParams.set('output', '1')
+    url.searchParams.set('channel', outputChannelName)
+    const popup = window.open(
+      url.toString(),
+      `vyra-output-${outputChannelName}`,
+      'popup,width=1280,height=800',
+    )
+
+    if (!popup) {
+      setOutputError('The output window was blocked. Allow pop-ups for this site and try again.')
+      return
+    }
+
+    outputWindowRef.current = popup
+    setOutputOpen(true)
+    setOutputError('')
+    const payload = { ...outputStateRef.current, sentAt: Date.now() }
+    outputStateRef.current = payload
+    outputChannelRef.current?.postMessage({
+      type: 'state',
+      payload,
+    })
+    outputChannelRef.current?.postMessage({
+      type: 'live-frames',
+      frames: outputFramesRef.current,
+    })
+  }
 
   const handleFiles = async (files) => {
     if (working || reading) return
@@ -551,7 +698,7 @@ export function Studio() {
       <StudioHeader status={status} />
 
       <main className="mx-auto max-w-[1440px] px-5 pb-16 pt-7 lg:px-10 lg:pt-9">
-        <div className="mb-7 flex items-end justify-between gap-6">
+        <div className="mb-7 flex flex-wrap items-end justify-between gap-4">
           <div>
             <h1 className="font-display text-[22px] font-medium tracking-[-0.02em] text-cloud">
               Create a cinematic composition
@@ -563,10 +710,38 @@ export function Studio() {
               <p className="mono-meta mt-2 text-signal/80">{draftNote}</p>
             )}
           </div>
-          <span className="mono-meta hidden shrink-0 text-steel/40 md:block">
-            {ready ? 'COMPOSITION READY' : working ? 'PROCESSING' : 'NEW SESSION'}
-          </span>
+          <div className="flex items-center gap-3">
+            <Button
+              variant={liveCapture.phase === 'active' ? 'primary' : 'ghost'}
+              size="sm"
+              onClick={() => {
+                if (liveCapture.phase === 'active') stopCapture()
+                else setLiveModalOpen(true)
+              }}
+              disabled={['selecting', 'loading'].includes(liveCapture.phase)}
+              aria-label={liveCapture.phase === 'active' ? 'Stop live mode' : 'Start live mode'}
+            >
+              {liveCapture.phase === 'active' ? (
+                <Square className="h-3.5 w-3.5" strokeWidth={1.5} />
+              ) : (
+                <MonitorPlay className="h-3.5 w-3.5" strokeWidth={1.5} />
+              )}
+              {liveCapture.phase === 'active' ? 'Stop live mode' : 'Live mode'}
+            </Button>
+            <Button variant="ghost" size="sm" onClick={handleOpenOutput}>
+              <ExternalLink className="h-3.5 w-3.5" strokeWidth={1.5} />
+              Output window
+            </Button>
+            <span className="mono-meta hidden shrink-0 text-steel/40 md:block">
+              {ready ? 'COMPOSITION READY' : working ? 'PROCESSING' : 'NEW SESSION'}
+            </span>
+          </div>
         </div>
+        {outputError && (
+          <p className="mono-meta mb-5 text-right text-danger" role="alert">
+            {outputError}
+          </p>
+        )}
 
         <div className="grid gap-10 lg:grid-cols-12 lg:gap-12">
           <div className="lg:col-span-5 xl:col-span-4">
@@ -818,6 +993,15 @@ export function Studio() {
                 clips={clips}
                 onReshuffle={handleReshuffle}
                 onPrepared={handlePrepared}
+                liveCapture={liveCapture}
+                liveMargin={liveMargin}
+                liveFilter={look}
+                liveCopies={liveCopies}
+                headline={headline}
+                subtitle={subtitle}
+                typeStyle={typeStyle}
+                onOutputFrames={outputFramesHandler}
+                onPlaybackState={handlePlaybackState}
               />
             ) : status === 'working' ? (
               <div className={cx('mx-auto w-full', format.wrapperClass, 'lg:max-w-none')}>
@@ -833,11 +1017,35 @@ export function Studio() {
                     log={log}
                     formatLabel={format.ratioLabel}
                   />
+                  <LiveFaceStage
+                    active={liveCapture.phase === 'active'}
+                    videoRef={liveCapture.videoRef}
+                    faces={liveCapture.faces}
+                    margin={liveMargin}
+                    filter={look}
+                    copies={liveCopies}
+                    headline={headline}
+                    subtitle={subtitle}
+                    typeStyle={typeStyle}
+                    onOutputFrames={outputFramesHandler}
+                  />
                 </StageFrame>
               </div>
             ) : status === 'error' ? (
               <StageFrame format={format}>
                 <ErrorStage errors={errors} onRetry={handleCreate} />
+                <LiveFaceStage
+                  active={liveCapture.phase === 'active'}
+                  videoRef={liveCapture.videoRef}
+                  faces={liveCapture.faces}
+                  margin={liveMargin}
+                  filter={look}
+                  copies={liveCopies}
+                  headline={headline}
+                  subtitle={subtitle}
+                  typeStyle={typeStyle}
+                  onOutputFrames={outputFramesHandler}
+                />
               </StageFrame>
             ) : (
               <div className={cx('mx-auto w-full', format.wrapperClass, 'lg:max-w-none')}>
@@ -847,15 +1055,104 @@ export function Studio() {
                 </div>
                 <StageFrame format={format}>
                   <IdleStage format={format} />
+                  <LiveFaceStage
+                    active={liveCapture.phase === 'active'}
+                    videoRef={liveCapture.videoRef}
+                    faces={liveCapture.faces}
+                    margin={liveMargin}
+                    filter={look}
+                    copies={liveCopies}
+                    headline={headline}
+                    subtitle={subtitle}
+                    typeStyle={typeStyle}
+                    onOutputFrames={outputFramesHandler}
+                  />
                 </StageFrame>
                 <p className="mono-meta mt-3 text-center text-steel/40">
                   THE COMPOSITION APPEARS HERE AFTER CREATE
                 </p>
               </div>
             )}
+            {liveCapture.phase === 'active' && (
+              <LiveModeControls
+                margin={liveMargin}
+                onMarginChange={setLiveMargin}
+                copies={liveCopies}
+                onCopiesChange={setLiveCopies}
+                filter={look}
+                onFilterChange={handleLookChange}
+              />
+            )}
+            {liveCapture.phase === 'error' && !liveModalOpen && (
+              <p className="mono-meta mt-3 text-danger" role="alert">
+                {liveCapture.error}
+              </p>
+            )}
           </div>
         </div>
       </main>
+
+      <video ref={liveCapture.videoRef} autoPlay muted playsInline className="hidden" />
+
+      {liveModalOpen && (
+        <div className="fixed inset-0 z-[70] flex items-center justify-center bg-obsidian/80 p-5 backdrop-blur-sm">
+          <section
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="live-mode-title"
+            className="w-full max-w-md border border-hairline bg-obsidian p-6 shadow-2xl sm:p-8"
+          >
+            <div className="flex items-start justify-between gap-5">
+              <div>
+                <p className="mono-label text-signal-soft">LIVE MODE</p>
+                <h2 id="live-mode-title" className="mt-3 font-display text-2xl text-cloud">
+                  Choose a capture window
+                </h2>
+              </div>
+              <button
+                type="button"
+                onClick={closeLiveModal}
+                className="flex h-8 w-8 shrink-0 items-center justify-center border border-hairline text-steel transition-colors hover:border-hairline-strong hover:text-cloud"
+                aria-label="Close live mode dialog"
+              >
+                <X className="h-4 w-4" strokeWidth={1.5} />
+              </button>
+            </div>
+            <p className="mt-4 text-sm leading-6 text-steel">
+              Choose a window in your browser&apos;s sharing picker. Faces are detected in your
+              browser and placed in the preview frames.
+            </p>
+
+            {liveCapture.phase === 'loading' && (
+              <p className="mono-meta mt-5 text-steel" role="status">
+                LOADING FACE DETECTOR…
+              </p>
+            )}
+            {liveCapture.error && (
+              <p className="mono-meta mt-5 text-danger" role="alert">
+                {liveCapture.error}
+              </p>
+            )}
+
+            <div className="mt-7 flex flex-wrap gap-2">
+              <Button
+                size="md"
+                onClick={async () => {
+                  const started = await liveCapture.startCapture()
+                  if (started) setLiveModalOpen(false)
+                }}
+                disabled={['selecting', 'loading'].includes(liveCapture.phase)}
+              >
+                <MonitorPlay className="h-4 w-4" strokeWidth={1.5} />
+                {liveCapture.phase === 'selecting' ? 'Choose a window…' : 'Choose window'}
+              </Button>
+              <Button variant="ghost" size="md" onClick={closeLiveModal}>
+                Cancel
+              </Button>
+            </div>
+          </section>
+        </div>
+      )}
     </div>
   )
 }

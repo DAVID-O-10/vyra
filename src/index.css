@@ -203,10 +203,68 @@
   animation: vyra-pulse 1.4s ease-in-out infinite;
 }
 
+.live-ai-grid {
+  background-image:
+    linear-gradient(rgba(128, 87, 255, 0.08) 1px, transparent 1px),
+    linear-gradient(90deg, rgba(128, 87, 255, 0.08) 1px, transparent 1px),
+    radial-gradient(ellipse at 50% 45%, rgba(128, 87, 255, 0.2), transparent 68%);
+  background-size: 32px 32px, 32px 32px, auto;
+  mask-image: radial-gradient(ellipse at center, #000 12%, transparent 85%);
+}
+
+.live-scan-beam {
+  top: 0;
+  height: 1px;
+  background: linear-gradient(90deg, transparent, var(--color-signal-soft), transparent);
+  box-shadow: 0 0 12px rgba(157, 125, 255, 0.8);
+  animation: vyra-live-scan 5s linear infinite;
+}
+
+.live-face-scan {
+  top: 0;
+  height: 1px;
+  background: linear-gradient(90deg, transparent, rgba(157, 125, 255, 0.9), transparent);
+  box-shadow: 0 0 8px rgba(157, 125, 255, 0.85);
+  animation: vyra-live-card-scan 3.2s ease-in-out infinite;
+}
+
+@keyframes vyra-live-scan {
+  0% {
+    top: 0%;
+    opacity: 0;
+  }
+  8%,
+  92% {
+    opacity: 0.75;
+  }
+  100% {
+    top: 100%;
+    opacity: 0;
+  }
+}
+
+@keyframes vyra-live-card-scan {
+  0%,
+  100% {
+    top: 0;
+    opacity: 0;
+  }
+  15%,
+  80% {
+    opacity: 0.8;
+  }
+  90% {
+    top: 100%;
+    opacity: 0;
+  }
+}
+
 @media (prefers-reduced-motion: reduce) {
   .anim-rise,
   .anim-drift,
-  .anim-pulse {
+  .anim-pulse,
+  .live-scan-beam,
+  .live-face-scan {
     animation: none;
   }
 }

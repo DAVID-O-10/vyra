@@ -7,8 +7,23 @@ import { CompositionRenderer } from '../../engine/renderer'
 import { Button } from '../ui/Button'
 import { CornerTicks } from '../ui/CornerTicks'
 import { cx } from '../ui/cx'
+import { LiveFaceStage } from './LiveFaceCapture'
 
-export function PreviewStage({ manifest, clips, onReshuffle, onPrepared }) {
+export function PreviewStage({
+  manifest,
+  clips,
+  onReshuffle,
+  onPrepared,
+  liveCapture,
+  liveMargin,
+  liveFilter,
+  liveCopies,
+  headline,
+  subtitle,
+  typeStyle,
+  onOutputFrames,
+  onPlaybackState,
+}) {
   const containerRef = useRef(null)
   const rendererRef = useRef(null)
   const loopRef = useRef(null)
@@ -76,6 +91,7 @@ export function PreviewStage({ manifest, clips, onReshuffle, onPrepared }) {
         cancelAnimationFrame(rafRef.current)
         renderer.pause()
         setPlaying(false)
+        onPlaybackState?.({ time: manifest.duration, playing: false })
         return
       }
       const t = Math.max(0, elapsed)
@@ -84,6 +100,7 @@ export function PreviewStage({ manifest, clips, onReshuffle, onPrepared }) {
       const now = performance.now()
       if (now - lastReport > 90) {
         setTime(t)
+        onPlaybackState?.({ time: t, playing: true })
         lastReport = now
       }
       rafRef.current = requestAnimationFrame(loop)
@@ -102,6 +119,7 @@ export function PreviewStage({ manifest, clips, onReshuffle, onPrepared }) {
         clockRef.current = { start: performance.now(), offset: 0 }
         playingRef.current = true
         setPlaying(true)
+        onPlaybackState?.({ time: 0, playing: true })
         rafRef.current = requestAnimationFrame(loop)
         preparedRef.current?.()
 
@@ -152,6 +170,7 @@ export function PreviewStage({ manifest, clips, onReshuffle, onPrepared }) {
       cancelAnimationFrame(rafRef.current)
       renderer.pause()
       setPlaying(false)
+      onPlaybackState?.({ time: timeRef.current, playing: false })
       return
     }
     // Replay from the top once the take has run out.
@@ -162,8 +181,9 @@ export function PreviewStage({ manifest, clips, onReshuffle, onPrepared }) {
     clockRef.current = { start: performance.now(), offset: start }
     playingRef.current = true
     setPlaying(true)
+    onPlaybackState?.({ time: start, playing: true })
     loopRef.current?.()
-  }, [manifest.duration])
+  }, [manifest.duration, onPlaybackState])
 
   const handleSeek = useCallback((value) => {
     const renderer = rendererRef.current
@@ -171,10 +191,11 @@ export function PreviewStage({ manifest, clips, onReshuffle, onPrepared }) {
     timeRef.current = value
     setTime(value)
     renderer.draw(value)
+    onPlaybackState?.({ time: value, playing: playingRef.current })
     if (playingRef.current) {
       clockRef.current = { start: performance.now(), offset: value }
     }
-  }, [])
+  }, [onPlaybackState])
 
   const commitSeek = useCallback(() => {
     rendererRef.current?.seek(timeRef.current)
@@ -192,6 +213,7 @@ export function PreviewStage({ manifest, clips, onReshuffle, onPrepared }) {
       cancelAnimationFrame(rafRef.current)
       rendererRef.current?.pause()
       setPlaying(false)
+      onPlaybackState?.({ time: timeRef.current, playing: false })
     }
 
     const controller = new AbortController()
@@ -262,6 +284,18 @@ export function PreviewStage({ manifest, clips, onReshuffle, onPrepared }) {
       >
         <div ref={containerRef} className="absolute inset-0 overflow-hidden" />
         <CornerTicks tone="strong" />
+        <LiveFaceStage
+          active={liveCapture.phase === 'active'}
+          videoRef={liveCapture.videoRef}
+          faces={liveCapture.faces}
+          margin={liveMargin}
+          filter={liveFilter}
+          copies={liveCopies}
+          headline={headline}
+          subtitle={subtitle}
+          typeStyle={typeStyle}
+          onOutputFrames={onOutputFrames}
+        />
 
         {preparing && (
           <div className="absolute inset-0 z-20 flex flex-col items-center justify-center gap-4 bg-obsidian/90">
@@ -408,6 +442,7 @@ export function PreviewStage({ manifest, clips, onReshuffle, onPrepared }) {
           )}
         </div>
       </div>
+
     </div>
   )
 }
