@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { CompositionRenderer } from '../../engine/renderer'
 import { DEFAULT_FORMAT, previewFor, resolveFormat } from '../../lib/formats'
 import { CornerTicks } from '../ui/CornerTicks'
@@ -8,16 +8,26 @@ import { LiveFaceStage } from './LiveFaceCapture'
 export function OutputWindow() {
   const [output, setOutput] = useState(null)
   const [liveFrames, setLiveFrames] = useState([])
+  const [liveTracking, setLiveTracking] = useState({ faces: [], videoSize: null })
+  const [liveStream, setLiveStream] = useState(null)
   const [error, setError] = useState('')
+  const [clientId] = useState(() => `${Date.now()}-${Math.random().toString(36).slice(2)}`)
   const containerRef = useRef(null)
   const outputRef = useRef(null)
   const rendererRef = useRef(null)
+  const peerRef = useRef(null)
+  const peerSessionRef = useRef(null)
+  const pendingCandidatesRef = useRef([])
 
   const channelName =
     new URLSearchParams(window.location.search).get('channel') ?? 'vyra-output'
   const manifest = output?.manifest
   const compositionId = manifest?.id
   const format = resolveFormat(manifest?.format ?? DEFAULT_FORMAT)
+  const isLiveOutput = output?.mode === 'live'
+  const handleStreamError = useCallback((message) => {
+    setError(`Live video playback failed: ${message}`)
+  }, [])
 
   useEffect(() => {
     outputRef.current = output
@@ -30,17 +40,145 @@ export function OutputWindow() {
     }
 
     const channel = new BroadcastChannel(channelName)
-    channel.onmessage = ({ data }) => {
+    channel.onmessage = async ({ data }) => {
       if (data?.type === 'state') {
         setOutput(data.payload)
+        if (data.payload?.mode !== 'live') {
+          setLiveStream(null)
+          setLiveFrames([])
+          setLiveTracking({ faces: [], videoSize: null })
+          peerRef.current?.close()
+          peerRef.current = null
+          peerSessionRef.current = null
+          pendingCandidatesRef.current = []
+        }
       } else if (data?.type === 'live-frames') {
-        setLiveFrames(data.frames)
+        setLiveFrames(Array.isArray(data.frames) ? data.frames : [])
+        setLiveTracking({
+          faces: Array.isArray(data.faces) ? data.faces : [],
+          videoSize: data.videoSize ?? null,
+        })
+      } else if (data?.type === 'rtc-offer') {
+        if (!('RTCPeerConnection' in window)) {
+          const message = 'This browser cannot receive live video.'
+          setError(message)
+          channel.postMessage({ type: 'rtc-error', sessionId: data.sessionId, message })
+          return
+        }
+
+        peerRef.current?.close()
+        let peer
+        try {
+          peer = new RTCPeerConnection()
+        } catch (cause) {
+          const message =
+            cause instanceof Error
+              ? `Unable to create the live video receiver: ${cause.message}`
+              : 'Unable to create the live video receiver.'
+          setError(message)
+          channel.postMessage({ type: 'rtc-error', sessionId: data.sessionId, message })
+          return
+        }
+
+        peerRef.current = peer
+        peerSessionRef.current = data.sessionId
+        pendingCandidatesRef.current = []
+        setLiveStream(null)
+        peer.ontrack = (event) => {
+          if (peerSessionRef.current !== data.sessionId) return
+          const stream = event.streams[0] ?? new MediaStream([event.track])
+          setLiveStream(stream)
+        }
+        peer.onicecandidate = ({ candidate }) => {
+          if (!candidate || peerSessionRef.current !== data.sessionId) return
+          channel.postMessage({
+            type: 'rtc-candidate',
+            source: 'output',
+            sessionId: data.sessionId,
+            candidate: candidate.toJSON(),
+          })
+        }
+        peer.onconnectionstatechange = () => {
+          if (peerSessionRef.current !== data.sessionId) return
+          if (peer.connectionState === 'connected') {
+            setError('')
+            channel.postMessage({ type: 'rtc-connected', sessionId: data.sessionId })
+          } else if (peer.connectionState === 'failed') {
+            const message = 'The live video connection could not be established.'
+            setError(message)
+            channel.postMessage({ type: 'rtc-error', sessionId: data.sessionId, message })
+          }
+        }
+
+        try {
+          await peer.setRemoteDescription(data.description)
+          if (peerRef.current !== peer) return
+          const candidates = pendingCandidatesRef.current.splice(0)
+          await Promise.all(candidates.map((candidate) => peer.addIceCandidate(candidate)))
+          if (peerRef.current !== peer) return
+          const answer = await peer.createAnswer()
+          await peer.setLocalDescription(answer)
+          if (peerRef.current !== peer) return
+          channel.postMessage({
+            type: 'rtc-answer',
+            sessionId: data.sessionId,
+            description: {
+              type: peer.localDescription.type,
+              sdp: peer.localDescription.sdp,
+            },
+          })
+        } catch (cause) {
+          if (peerRef.current !== peer) return
+          const message =
+            cause instanceof Error
+              ? `Unable to receive live video: ${cause.message}`
+              : 'Unable to receive live video.'
+          setError(message)
+          channel.postMessage({ type: 'rtc-error', sessionId: data.sessionId, message })
+          if (peerRef.current === peer) {
+            peer.close()
+            peerRef.current = null
+            peerSessionRef.current = null
+          }
+        }
+      } else if (
+        data?.type === 'rtc-candidate' &&
+        data.source === 'studio' &&
+        data.sessionId === peerSessionRef.current &&
+        peerRef.current
+      ) {
+        const peer = peerRef.current
+        try {
+          if (peer.remoteDescription) {
+            await peer.addIceCandidate(data.candidate)
+          } else {
+            pendingCandidatesRef.current.push(data.candidate)
+          }
+        } catch (cause) {
+          if (peerRef.current !== peer) return
+          const message =
+            cause instanceof Error
+              ? `Unable to add a live video route: ${cause.message}`
+              : 'Unable to add a live video route.'
+          setError(message)
+          channel.postMessage({ type: 'rtc-error', sessionId: data.sessionId, message })
+        }
+      } else if (data?.type === 'rtc-connected') {
+        setError('')
+      } else if (data?.type === 'rtc-error') {
+        setError(data.message)
       }
     }
-    channel.postMessage({ type: 'request' })
+    channel.postMessage({ type: 'request', clientId })
 
-    return () => channel.close()
-  }, [channelName])
+    return () => {
+      channel.close()
+      peerRef.current?.close()
+      peerRef.current = null
+      peerSessionRef.current = null
+      pendingCandidatesRef.current = []
+    }
+  }, [channelName, clientId])
 
   useEffect(() => {
     const container = containerRef.current
@@ -145,20 +283,28 @@ export function OutputWindow() {
   ])
 
   return (
-    <main className="flex min-h-[100dvh] items-center justify-center bg-[#05060a] p-3 sm:p-5">
-      <div className={cx('mx-auto w-full', format.wrapperClass)}>
+    <main
+      className={cx(
+        'flex items-center justify-center bg-[#05060a]',
+        isLiveOutput ? 'h-[100dvh] w-full overflow-hidden' : 'min-h-[100dvh] p-3 sm:p-5',
+      )}
+    >
+      <div className={cx(isLiveOutput ? 'h-full w-full' : `mx-auto w-full ${format.wrapperClass}`)}>
         <div
           className={cx(
-            'relative w-full overflow-hidden border border-hairline bg-[#07080e]',
-            format.stageClass,
+            'relative overflow-hidden bg-[#07080e]',
+            isLiveOutput
+              ? 'h-full w-full'
+              : `w-full border border-hairline ${format.stageClass}`,
           )}
-          style={{ aspectRatio: format.aspect }}
+          style={isLiveOutput ? undefined : { aspectRatio: format.aspect }}
         >
           <div ref={containerRef} className="absolute inset-0 overflow-hidden" />
 
           {output?.mode === 'live' && (
             <LiveFaceStage
               active
+              fullScreen
               videoRef={null}
               faces={[]}
               margin={output.margin}
@@ -168,6 +314,10 @@ export function OutputWindow() {
               subtitle={output.subtitle}
               typeStyle={output.typeStyle}
               imageFrames={liveFrames}
+              liveStream={liveStream}
+              trackingFaces={liveTracking.faces}
+              videoSize={liveTracking.videoSize}
+              onStreamError={handleStreamError}
             />
           )}
 

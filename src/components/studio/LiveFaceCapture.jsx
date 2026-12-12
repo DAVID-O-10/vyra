@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef } from 'react'
 import { LOOKS } from '../../engine/looks'
 import { cx } from '../ui/cx'
+import { FaceTrackingOverlay } from './FaceTrackingOverlay'
 
 const IMAGE_FILTERS = {
   natural: 'none',
@@ -17,6 +18,7 @@ const TYPE_CLASSES = {
 
 export function LiveFaceStage({
   active,
+  fullScreen = false,
   videoRef,
   faces,
   margin,
@@ -27,8 +29,13 @@ export function LiveFaceStage({
   typeStyle,
   imageFrames,
   onOutputFrames,
+  liveStream,
+  trackingFaces = [],
+  videoSize,
+  onStreamError,
 }) {
   const canvasesRef = useRef(new Map())
+  const outputVideoRef = useRef(null)
   const visibleFaces = useMemo(
     () => {
       if (imageFrames) {
@@ -48,10 +55,29 @@ export function LiveFaceStage({
   )
 
   useEffect(() => {
+    const video = outputVideoRef.current
+    if (!video) return undefined
+
+    video.srcObject = liveStream ?? null
+    if (liveStream) {
+      video.play().catch((cause) => {
+        if (video.srcObject !== liveStream) return
+        onStreamError?.(
+          cause instanceof Error ? cause.message : 'The live video could not start playing.',
+        )
+      })
+    }
+
+    return () => {
+      if (video.srcObject === liveStream) video.srcObject = null
+    }
+  }, [liveStream, onStreamError])
+
+  useEffect(() => {
     if (imageFrames) return
     const video = videoRef.current
     if (!video?.videoWidth || !video.videoHeight) {
-      onOutputFrames?.([])
+      onOutputFrames?.([], [], null)
       return
     }
 
@@ -103,6 +129,12 @@ export function LiveFaceStage({
             },
           ]
         }),
+        faces.map((face, index) => ({
+          trackId: face.trackId ?? index,
+          box: face.box,
+          confidence: face.confidence,
+        })),
+        { width: video.videoWidth, height: video.videoHeight },
       )
     }
   }, [faces, filter, imageFrames, margin, onOutputFrames, videoRef, visibleFaces])
@@ -111,20 +143,51 @@ export function LiveFaceStage({
     <div
       aria-hidden={!active}
       className={cx(
-        'pointer-events-none absolute inset-0 z-10 flex flex-col overflow-hidden bg-[#08090d] px-5 py-5 transition-opacity duration-700 ease-out sm:px-8 sm:py-7',
+        'pointer-events-none absolute inset-0 z-10 overflow-hidden bg-[#08090d] transition-opacity duration-700 ease-out',
+        fullScreen ? 'p-0' : 'flex flex-col px-5 py-5 sm:px-8 sm:py-7',
         active ? 'opacity-100' : 'opacity-0',
       )}
     >
-      <div
-        className="live-ai-grid pointer-events-none absolute inset-0 opacity-50"
-        aria-hidden="true"
-      />
-      <div
-        className="live-scan-beam pointer-events-none absolute inset-x-0 z-10"
-        aria-hidden="true"
-      />
+      {fullScreen && (
+        <>
+          <video
+            ref={outputVideoRef}
+            autoPlay
+            muted
+            playsInline
+            className="absolute inset-0 h-full w-full object-contain"
+            aria-hidden="true"
+          />
+          <FaceTrackingOverlay
+            faces={trackingFaces}
+            width={videoSize?.width}
+            height={videoSize?.height}
+          />
+        </>
+      )}
 
-      <div className="relative z-20 mb-4 flex items-center justify-between gap-4 border-b border-signal/20 pb-3">
+      <div
+        className={cx(
+          'live-ai-grid pointer-events-none absolute inset-0',
+          fullScreen ? 'opacity-15' : 'opacity-50',
+        )}
+        aria-hidden="true"
+      />
+      {!fullScreen && (
+        <div
+          className="live-scan-beam pointer-events-none absolute inset-x-0 z-10"
+          aria-hidden="true"
+        />
+      )}
+
+      <div
+        className={cx(
+          'flex items-center justify-between gap-4 border-b border-signal/20 pb-3',
+          fullScreen
+            ? 'absolute left-4 right-4 top-4 z-20 bg-obsidian/45 px-3 py-3 backdrop-blur-md sm:left-7 sm:right-7 sm:top-7'
+            : 'relative z-20 mb-4',
+        )}
+      >
         <div>
           <div className="flex items-center gap-2">
             <span className="h-1.5 w-1.5 animate-pulse bg-signal-soft shadow-[0_0_10px_#9d7dff]" />
@@ -144,79 +207,114 @@ export function LiveFaceStage({
       </div>
 
       {visibleFaces.length ? (
-        <div className="relative z-0 grid min-h-0 flex-1 auto-rows-max grid-cols-[repeat(auto-fit,minmax(112px,1fr))] content-center justify-items-center gap-4 overflow-y-auto px-1 py-2 sm:gap-6">
+        <div
+          className={cx(
+            fullScreen
+              ? 'pointer-events-auto absolute inset-x-0 bottom-4 z-20 flex items-end justify-center gap-3 overflow-x-auto overflow-y-auto px-4 py-2 sm:bottom-6'
+              : 'relative z-0 grid min-h-0 flex-1 auto-rows-max content-center justify-center justify-items-center gap-4 overflow-y-auto px-1 py-2 sm:gap-6',
+          )}
+          style={
+            fullScreen
+              ? { maxHeight: 'calc(100% - 6rem)' }
+              : { gridTemplateColumns: 'repeat(auto-fit, minmax(112px, 1fr))' }
+          }
+        >
           {visibleFaces.map(({ face, index, copy, image }) => {
             const key = `${index}-${copy}`
             const confidence =
               face.confidence == null ? null : `${Math.round(face.confidence * 100)}%`
             return (
-              <figure
+              <div
                 key={key}
-                className="anim-drift relative w-full max-w-[190px] border border-signal/35 bg-gradient-to-br from-[#171327] via-slate-deep to-obsidian p-2 shadow-[0_0_24px_rgba(128,87,255,0.14),0_15px_35px_#0009]"
+                className={cx(
+                  'anim-face-lock',
+                  fullScreen ? 'w-[min(60vw,216px)] shrink-0' : 'w-full',
+                )}
                 style={{
-                  '--drift-x': `${3 + ((index + copy) % 4)}px`,
-                  '--drift-y': `${-5 - ((index * 2 + copy) % 5)}px`,
-                  '--drift-rot': `${((index + copy) % 3) - 1}deg`,
-                  '--drift-duration': `${11 + ((index + copy) % 6)}s`,
-                  animationDelay: `${-1.4 * (index + copy)}s`,
+                  '--lock-x': `${index % 2 ? 18 : -18}px`,
+                  '--lock-y': `${copy % 2 ? -14 : 14}px`,
+                  animationDelay: `${Math.min((index + copy) * 70, 350)}ms`,
                 }}
               >
-                {headline && (
-                  <p
-                    className={cx(
-                      'line-clamp-2 min-h-[2.4em] break-words text-[clamp(8px,0.9vw,11px)] leading-tight text-cloud',
-                      TYPE_CLASSES[typeStyle],
-                    )}
-                  >
-                    {headline}
-                  </p>
-                )}
-                <div className="relative mt-2 overflow-hidden border border-signal/30 bg-slate-deep">
-                  {image ? (
-                    <img
-                      src={image}
-                      alt={`Live face ${index + 1}${copy ? ` copy ${copy + 1}` : ''}`}
-                      className="aspect-[4/5] w-full object-cover"
-                    />
-                  ) : (
-                    <canvas
-                      ref={(canvas) => {
-                        if (canvas) canvasesRef.current.set(key, canvas)
-                        else canvasesRef.current.delete(key)
-                      }}
-                      aria-label={`Live face ${index + 1}${copy ? ` copy ${copy + 1}` : ''}`}
-                      className="aspect-[4/5] w-full object-cover"
-                    />
+                <figure
+                  className={cx(
+                    'anim-drift relative w-full border border-signal/35 bg-gradient-to-br from-[#171327] via-slate-deep to-obsidian p-2 shadow-[0_0_24px_rgba(128,87,255,0.14),0_15px_35px_#0009]',
+                    fullScreen ? 'mx-auto max-w-[216px]' : 'max-w-[190px]',
                   )}
-                  <span className="pointer-events-none absolute inset-[5%] border border-cloud/20" />
-                  <span className="mono-meta absolute right-1.5 top-1.5 bg-obsidian/75 px-1 text-signal-soft">
-                    {confidence ?? 'TRACKING'}
-                  </span>
-                  <span className="live-face-scan pointer-events-none absolute inset-x-0" />
-                </div>
-                {subtitle && (
-                  <p
-                    className={cx(
-                      'mt-2 line-clamp-2 min-h-[2.4em] break-words text-[clamp(7px,0.72vw,9px)] leading-snug text-steel',
-                      TYPE_CLASSES[typeStyle],
+                  style={{
+                    maxWidth: fullScreen
+                      ? 'min(60vw, 216px, max(112px, calc((100dvh - 180px) * 0.8)))'
+                      : undefined,
+                    '--drift-x': `${3 + ((index + copy) % 4)}px`,
+                    '--drift-y': `${-5 - ((index * 2 + copy) % 5)}px`,
+                    '--drift-rot': `${((index + copy) % 3) - 1}deg`,
+                    '--drift-duration': `${11 + ((index + copy) % 6)}s`,
+                  }}
+                >
+                  {headline && (
+                    <p
+                      className={cx(
+                        'line-clamp-2 min-h-[2.4em] break-words text-[clamp(8px,0.9vw,11px)] leading-tight text-cloud',
+                        TYPE_CLASSES[typeStyle],
+                      )}
+                    >
+                      {headline}
+                    </p>
+                  )}
+                  <div className="relative mt-2 overflow-hidden border border-signal/30 bg-slate-deep">
+                    {image ? (
+                      <img
+                        src={image}
+                        alt={`Live face ${index + 1}${copy ? ` copy ${copy + 1}` : ''}`}
+                        className="aspect-[4/5] w-full object-cover"
+                      />
+                    ) : (
+                      <canvas
+                        ref={(canvas) => {
+                          if (canvas) canvasesRef.current.set(key, canvas)
+                          else canvasesRef.current.delete(key)
+                        }}
+                        aria-label={`Live face ${index + 1}${copy ? ` copy ${copy + 1}` : ''}`}
+                        className="aspect-[4/5] w-full object-cover"
+                      />
                     )}
-                  >
-                    {subtitle}
-                  </p>
-                )}
-                <figcaption className="mono-meta mt-2 flex items-center justify-between border-t border-signal/20 pt-2 text-cloud/80">
-                  <span>
-                    FACE {String(index + 1).padStart(2, '0')}
-                    {copies > 1 && ` · ${String(copy + 1).padStart(2, '0')}`}
-                  </span>
-                  <span className="text-signal-soft">TRACKED</span>
-                </figcaption>
-              </figure>
+                    <span className="pointer-events-none absolute inset-[5%] border border-cloud/20" />
+                    <span className="mono-meta absolute right-1.5 top-1.5 bg-obsidian/75 px-1 text-signal-soft">
+                      {confidence ?? 'TRACKING'}
+                    </span>
+                    <span className="live-face-scan pointer-events-none absolute inset-x-0" />
+                  </div>
+                  {subtitle && (
+                    <p
+                      className={cx(
+                        'mt-2 line-clamp-2 min-h-[2.4em] break-words text-[clamp(7px,0.72vw,9px)] leading-snug text-steel',
+                        TYPE_CLASSES[typeStyle],
+                      )}
+                    >
+                      {subtitle}
+                    </p>
+                  )}
+                  <figcaption className="mono-meta mt-2 flex items-center justify-between border-t border-signal/20 pt-2 text-cloud/80">
+                    <span>
+                      FACE {String(index + 1).padStart(2, '0')}
+                      {copies > 1 && ` · ${String(copy + 1).padStart(2, '0')}`}
+                    </span>
+                    <span className="text-signal-soft">TRACKED</span>
+                  </figcaption>
+                </figure>
+              </div>
             )
           })}
         </div>
       ) : (
-        <div className="relative z-20 flex min-h-0 flex-1 flex-col items-center justify-center gap-3 text-center">
+        <div
+          className={cx(
+            'z-20 flex flex-col items-center justify-center gap-3 text-center',
+            fullScreen
+              ? 'absolute inset-x-0 bottom-24'
+              : 'relative flex-1',
+          )}
+        >
           <span className="h-2 w-2 animate-pulse bg-signal shadow-[0_0_16px_#8057ff]" aria-hidden="true" />
           <p className="mono-label text-steel/70">AI SCAN IN PROGRESS</p>
           <p className="mono-meta text-steel/40">MOVE INTO FRAME TO BEGIN TRACKING</p>

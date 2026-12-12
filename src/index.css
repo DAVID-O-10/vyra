@@ -199,8 +199,27 @@
   animation: vyra-drift var(--drift-duration, 14s) ease-in-out infinite;
 }
 
+.anim-face-lock {
+  animation: vyra-face-lock 720ms cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+
 .anim-pulse {
   animation: vyra-pulse 1.4s ease-in-out infinite;
+}
+
+@keyframes vyra-face-lock {
+  from {
+    opacity: 0;
+    transform: translate3d(var(--lock-x, 0), var(--lock-y, 14px), 0) scale(0.92);
+  }
+  72% {
+    opacity: 1;
+    transform: translate3d(0, -4px, 0) scale(1.015);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
 }
 
 .live-ai-grid {
@@ -226,6 +245,40 @@
   background: linear-gradient(90deg, transparent, rgba(157, 125, 255, 0.9), transparent);
   box-shadow: 0 0 8px rgba(157, 125, 255, 0.85);
   animation: vyra-live-card-scan 3.2s ease-in-out infinite;
+}
+
+.face-track--active {
+  filter: drop-shadow(0 0 5px rgba(157, 125, 255, 0.75));
+}
+
+.face-track--lost {
+  filter: none;
+}
+
+.face-track-outline {
+  fill: rgba(157, 125, 255, 0.025);
+  stroke: rgba(244, 245, 250, 0.38);
+  stroke-width: 0.8;
+}
+
+.face-track-corners {
+  fill: none;
+  stroke: var(--color-signal-soft);
+  stroke-width: 2.4;
+  stroke-dasharray: 52;
+  stroke-dashoffset: 52;
+  stroke-linecap: square;
+  stroke-linejoin: miter;
+}
+
+.face-track--active .face-track-corners {
+  animation: vyra-corners-in 480ms cubic-bezier(0.2, 0.7, 0.25, 1) both;
+}
+
+@keyframes vyra-corners-in {
+  to {
+    stroke-dashoffset: 0;
+  }
 }
 
 @keyframes vyra-live-scan {
@@ -262,9 +315,15 @@
 @media (prefers-reduced-motion: reduce) {
   .anim-rise,
   .anim-drift,
+  .anim-face-lock,
   .anim-pulse,
   .live-scan-beam,
-  .live-face-scan {
+  .live-face-scan,
+  .face-track--active .face-track-corners {
     animation: none;
+  }
+
+  .face-track-corners {
+    stroke-dashoffset: 0;
   }
 }

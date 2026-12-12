@@ -5,6 +5,48 @@ const WASM_URL = 'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@1.3.0/was
 const MODEL_URL =
   'https://storage.googleapis.com/mediapipe-models/face_detector/blaze_face_full_range/float16/1/blaze_face_full_range.tflite'
 
+function assignTrackIds(faces, previousTracks, timestamp, nextTrackId) {
+  const tracks = previousTracks.filter((track) => timestamp - track.lastSeen < 700)
+  const pairs = []
+
+  faces.forEach((face, faceIndex) => {
+    const centerX = face.box.originX + face.box.width / 2
+    const centerY = face.box.originY + face.box.height / 2
+
+    tracks.forEach((track) => {
+      const trackCenterX = track.box.originX + track.box.width / 2
+      const trackCenterY = track.box.originY + track.box.height / 2
+      const distance = Math.hypot(centerX - trackCenterX, centerY - trackCenterY)
+      const maxDistance =
+        Math.max(face.box.width, face.box.height, track.box.width, track.box.height) * 2.2
+
+      if (distance <= maxDistance) pairs.push({ faceIndex, trackId: track.id, distance })
+    })
+  })
+
+  pairs.sort((a, b) => a.distance - b.distance)
+  const assignedFaces = new Map()
+  const assignedTracks = new Set()
+  pairs.forEach(({ faceIndex, trackId }) => {
+    if (assignedFaces.has(faceIndex) || assignedTracks.has(trackId)) return
+    assignedFaces.set(faceIndex, trackId)
+    assignedTracks.add(trackId)
+  })
+
+  const updatedTracks = new Map(tracks.map((track) => [track.id, track]))
+  const trackedFaces = faces.map((face, faceIndex) => {
+    const trackId = assignedFaces.get(faceIndex) ?? nextTrackId++
+    updatedTracks.set(trackId, { id: trackId, box: face.box, lastSeen: timestamp })
+    return { ...face, trackId }
+  })
+
+  return {
+    faces: trackedFaces,
+    tracks: [...updatedTracks.values()],
+    nextTrackId,
+  }
+}
+
 export function useLiveFaceCapture() {
   const videoRef = useRef(null)
   const streamRef = useRef(null)
@@ -13,6 +55,8 @@ export function useLiveFaceCapture() {
   const animationRef = useRef(0)
   const lastDetectionRef = useRef(0)
   const processFrameRef = useRef(null)
+  const faceTracksRef = useRef([])
+  const nextTrackIdRef = useRef(0)
   const [phase, setPhase] = useState('idle')
   const [error, setError] = useState('')
   const [faces, setFaces] = useState([])
@@ -30,6 +74,7 @@ export function useLiveFaceCapture() {
 
     detectorRef.current?.close()
     detectorRef.current = null
+    faceTracksRef.current = []
   }, [])
 
   const stopCapture = useCallback(() => {
@@ -54,14 +99,21 @@ export function useLiveFaceCapture() {
 
     try {
       const detections = detectorRef.current.detectForVideo(video, timestamp).detections
-      setFaces(
-        detections
-          .filter((face) => face.boundingBox)
-          .map((face) => ({
-            box: face.boundingBox,
-            confidence: face.categories?.[0]?.score ?? null,
-          })),
+      const detectedFaces = detections
+        .filter((face) => face.boundingBox)
+        .map((face) => ({
+          box: face.boundingBox,
+          confidence: face.categories?.[0]?.score ?? null,
+        }))
+      const tracked = assignTrackIds(
+        detectedFaces,
+        faceTracksRef.current,
+        timestamp,
+        nextTrackIdRef.current,
       )
+      faceTracksRef.current = tracked.tracks
+      nextTrackIdRef.current = tracked.nextTrackId
+      setFaces(tracked.faces)
     } catch (cause) {
       releaseCapture()
       setPhase('error')
@@ -77,6 +129,8 @@ export function useLiveFaceCapture() {
     const requestId = ++requestRef.current
     setError('')
     setFaces([])
+    faceTracksRef.current = []
+    nextTrackIdRef.current = 0
 
     if (!navigator.mediaDevices?.getDisplayMedia) {
       setPhase('error')

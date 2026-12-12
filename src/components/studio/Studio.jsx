@@ -266,13 +266,26 @@ export function Studio() {
   const outputWindowRef = useRef(null)
   const outputChannelRef = useRef(null)
   const outputFramesRef = useRef([])
+  const outputTrackingRef = useRef({ faces: [], videoSize: null })
   const outputStateRef = useRef(null)
+  const outputPeerRef = useRef(null)
+  const outputPeerSessionRef = useRef(null)
+  const outputPeerAttemptRef = useRef(0)
+  const outputPendingCandidatesRef = useRef([])
+  const outputReadyRef = useRef(false)
+  const outputClientIdRef = useRef(null)
 
-  const handleOutputFrames = useCallback((frames) => {
+  const handleOutputFrames = useCallback((frames, faces, videoSize) => {
     outputFramesRef.current = frames
+    outputTrackingRef.current = { faces, videoSize }
     const popup = outputWindowRef.current
     if (popup && !popup.closed) {
-      outputChannelRef.current?.postMessage({ type: 'live-frames', frames })
+      outputChannelRef.current?.postMessage({
+        type: 'live-frames',
+        frames,
+        faces,
+        videoSize,
+      })
     }
   }, [])
 
@@ -284,26 +297,201 @@ export function Studio() {
     clipsRef.current = clips
   }, [clips])
 
+  const stopOutputPeer = useCallback(() => {
+    outputPeerAttemptRef.current += 1
+    outputPeerRef.current?.close()
+    outputPeerRef.current = null
+    outputPeerSessionRef.current = null
+    outputPendingCandidatesRef.current = []
+  }, [])
+
+  const connectOutputPeer = useCallback(async () => {
+    if (outputPeerRef.current || !outputReadyRef.current) return
+    const stream = liveCapture.videoRef.current?.srcObject
+    const channel = outputChannelRef.current
+    if (!stream || !channel) return
+
+    if (!('RTCPeerConnection' in window)) {
+      const message = 'This browser cannot send live video to the output window.'
+      setOutputError(message)
+      channel.postMessage({ type: 'rtc-error', message })
+      return
+    }
+
+    const attempt = ++outputPeerAttemptRef.current
+    const sessionId = `${Date.now()}-${Math.random().toString(36).slice(2)}`
+    let peer
+    try {
+      peer = new RTCPeerConnection()
+    } catch (cause) {
+      const message =
+        cause instanceof Error
+          ? `Unable to create the live video connection: ${cause.message}`
+          : 'Unable to create the live video connection.'
+      setOutputError(message)
+      channel.postMessage({ type: 'rtc-error', sessionId, message })
+      return
+    }
+
+    outputPeerRef.current = peer
+    outputPeerSessionRef.current = sessionId
+    outputPendingCandidatesRef.current = []
+    let offerPosted = false
+    const pendingLocalCandidates = []
+    const sendCandidate = (candidate) =>
+      channel.postMessage({
+        type: 'rtc-candidate',
+        source: 'studio',
+        sessionId,
+        candidate,
+      })
+
+    peer.onicecandidate = ({ candidate }) => {
+      if (!candidate || outputPeerSessionRef.current !== sessionId) return
+      const serialized = candidate.toJSON()
+      if (offerPosted) sendCandidate(serialized)
+      else pendingLocalCandidates.push(serialized)
+    }
+    peer.onconnectionstatechange = () => {
+      if (outputPeerSessionRef.current !== sessionId) return
+      if (peer.connectionState === 'connected') {
+        setOutputError('')
+        channel.postMessage({ type: 'rtc-connected', sessionId })
+      } else if (peer.connectionState === 'failed') {
+        const message = 'The live video connection to the output window failed.'
+        setOutputError(message)
+        channel.postMessage({ type: 'rtc-error', sessionId, message })
+      }
+    }
+
+    try {
+      stream.getVideoTracks().forEach((track) => peer.addTrack(track, stream))
+      const offer = await peer.createOffer()
+      if (attempt !== outputPeerAttemptRef.current) return
+      await peer.setLocalDescription(offer)
+      if (attempt !== outputPeerAttemptRef.current) return
+      channel.postMessage({
+        type: 'rtc-offer',
+        sessionId,
+        description: {
+          type: peer.localDescription.type,
+          sdp: peer.localDescription.sdp,
+        },
+      })
+      offerPosted = true
+      pendingLocalCandidates.splice(0).forEach(sendCandidate)
+    } catch (cause) {
+      if (attempt !== outputPeerAttemptRef.current) return
+      stopOutputPeer()
+      const message =
+        cause instanceof Error
+          ? `Unable to connect live video to the output window: ${cause.message}`
+          : 'Unable to connect live video to the output window.'
+      setOutputError(message)
+      channel.postMessage({ type: 'rtc-error', sessionId, message })
+    }
+  }, [liveCapture.videoRef, stopOutputPeer])
+
   useEffect(() => {
     if (!('BroadcastChannel' in window)) return undefined
 
     const channel = new BroadcastChannel(outputChannelName)
     outputChannelRef.current = channel
-    channel.onmessage = ({ data }) => {
-      if (data?.type !== 'request') return
-      const payload = { ...outputStateRef.current, sentAt: Date.now() }
-      outputStateRef.current = payload
-      channel.postMessage({ type: 'state', payload })
-      channel.postMessage({ type: 'live-frames', frames: outputFramesRef.current })
+    channel.onmessage = async ({ data }) => {
+      if (data?.type === 'request') {
+        outputReadyRef.current = true
+        if (data.clientId !== outputClientIdRef.current) {
+          outputClientIdRef.current = data.clientId
+          stopOutputPeer()
+        }
+        const payload = { ...outputStateRef.current, sentAt: Date.now() }
+        outputStateRef.current = payload
+        channel.postMessage({ type: 'state', payload })
+        channel.postMessage({
+          type: 'live-frames',
+          frames: outputFramesRef.current,
+          ...outputTrackingRef.current,
+        })
+        if (payload.mode === 'live' && !outputPeerRef.current) connectOutputPeer()
+      } else if (
+        data?.type === 'rtc-answer' &&
+        data.sessionId === outputPeerSessionRef.current &&
+        outputPeerRef.current
+      ) {
+        const peer = outputPeerRef.current
+        try {
+          await peer.setRemoteDescription(data.description)
+          if (outputPeerRef.current !== peer) return
+          const candidates = outputPendingCandidatesRef.current.splice(0)
+          await Promise.all(candidates.map((candidate) => peer.addIceCandidate(candidate)))
+        } catch (cause) {
+          if (outputPeerRef.current !== peer) return
+          const message =
+            cause instanceof Error
+              ? `Unable to establish live video: ${cause.message}`
+              : 'Unable to establish live video.'
+          setOutputError(message)
+          channel.postMessage({ type: 'rtc-error', sessionId: data.sessionId, message })
+        }
+      } else if (
+        data?.type === 'rtc-candidate' &&
+        data.source === 'output' &&
+        data.sessionId === outputPeerSessionRef.current &&
+        outputPeerRef.current
+      ) {
+        const peer = outputPeerRef.current
+        try {
+          if (peer.remoteDescription) {
+            await peer.addIceCandidate(data.candidate)
+          } else {
+            outputPendingCandidatesRef.current.push(data.candidate)
+          }
+        } catch (cause) {
+          if (outputPeerRef.current !== peer) return
+          const message =
+            cause instanceof Error
+              ? `Unable to add a live video route: ${cause.message}`
+              : 'Unable to add a live video route.'
+          setOutputError(message)
+          channel.postMessage({ type: 'rtc-error', sessionId: data.sessionId, message })
+        }
+      } else if (data?.type === 'rtc-error') {
+        setOutputError(data.message)
+      }
     }
 
     return () => {
       channel.close()
       outputChannelRef.current = null
+      outputReadyRef.current = false
+      outputClientIdRef.current = null
+      stopOutputPeer()
       const popup = outputWindowRef.current
       if (popup && !popup.closed) popup.close()
     }
-  }, [outputChannelName])
+  }, [connectOutputPeer, outputChannelName, stopOutputPeer])
+
+  useEffect(() => {
+    if (!outputOpen || liveCapture.phase !== 'active') {
+      stopOutputPeer()
+      return undefined
+    }
+
+    if (outputReadyRef.current) connectOutputPeer()
+    return undefined
+  }, [connectOutputPeer, liveCapture.phase, outputOpen, stopOutputPeer])
+
+  useEffect(() => {
+    if (!outputOpen) return undefined
+    const interval = window.setInterval(() => {
+      if (!outputWindowRef.current?.closed) return
+      outputWindowRef.current = null
+      outputReadyRef.current = false
+      outputClientIdRef.current = null
+      setOutputOpen(false)
+    }, 500)
+    return () => window.clearInterval(interval)
+  }, [outputOpen])
 
   useEffect(() => {
     const payload = {
@@ -476,6 +664,11 @@ export function Studio() {
       current.focus()
       return
     }
+    if (current?.closed) {
+      outputReadyRef.current = false
+      outputClientIdRef.current = null
+      stopOutputPeer()
+    }
 
     const url = new URL(window.location.href)
     url.searchParams.set('output', '1')
@@ -503,6 +696,7 @@ export function Studio() {
     outputChannelRef.current?.postMessage({
       type: 'live-frames',
       frames: outputFramesRef.current,
+      ...outputTrackingRef.current,
     })
   }
 
