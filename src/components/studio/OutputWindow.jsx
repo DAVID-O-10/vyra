@@ -8,7 +8,6 @@ import { LiveFaceStage } from './LiveFaceCapture'
 export function OutputWindow() {
   const [output, setOutput] = useState(null)
   const [liveFrames, setLiveFrames] = useState([])
-  const [liveTracking, setLiveTracking] = useState({ faces: [], videoSize: null })
   const [liveStream, setLiveStream] = useState(null)
   const [error, setError] = useState('')
   const [clientId] = useState(() => `${Date.now()}-${Math.random().toString(36).slice(2)}`)
@@ -46,7 +45,6 @@ export function OutputWindow() {
         if (data.payload?.mode !== 'live') {
           setLiveStream(null)
           setLiveFrames([])
-          setLiveTracking({ faces: [], videoSize: null })
           peerRef.current?.close()
           peerRef.current = null
           peerSessionRef.current = null
@@ -54,10 +52,6 @@ export function OutputWindow() {
         }
       } else if (data?.type === 'live-frames') {
         setLiveFrames(Array.isArray(data.frames) ? data.frames : [])
-        setLiveTracking({
-          faces: Array.isArray(data.faces) ? data.faces : [],
-          videoSize: data.videoSize ?? null,
-        })
       } else if (data?.type === 'rtc-offer') {
         if (!('RTCPeerConnection' in window)) {
           const message = 'This browser cannot receive live video.'
@@ -315,8 +309,6 @@ export function OutputWindow() {
               typeStyle={output.typeStyle}
               imageFrames={liveFrames}
               liveStream={liveStream}
-              trackingFaces={liveTracking.faces}
-              videoSize={liveTracking.videoSize}
               onStreamError={handleStreamError}
             />
           )}

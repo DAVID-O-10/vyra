@@ -1,7 +1,6 @@
 import { useEffect, useMemo, useRef } from 'react'
 import { LOOKS } from '../../engine/looks'
 import { cx } from '../ui/cx'
-import { FaceTrackingOverlay } from './FaceTrackingOverlay'
 
 const IMAGE_FILTERS = {
   natural: 'none',
@@ -30,8 +29,6 @@ export function LiveFaceStage({
   imageFrames,
   onOutputFrames,
   liveStream,
-  trackingFaces = [],
-  videoSize,
   onStreamError,
 }) {
   const canvasesRef = useRef(new Map())
@@ -143,7 +140,8 @@ export function LiveFaceStage({
     <div
       aria-hidden={!active}
       className={cx(
-        'pointer-events-none absolute inset-0 z-10 overflow-hidden bg-[#08090d] transition-opacity duration-700 ease-out',
+        'pointer-events-none absolute inset-0 z-10 overflow-hidden transition-opacity duration-700 ease-out',
+        'bg-black',
         fullScreen ? 'p-0' : 'flex flex-col px-5 py-5 sm:px-8 sm:py-7',
         active ? 'opacity-100' : 'opacity-0',
       )}
@@ -155,29 +153,10 @@ export function LiveFaceStage({
             autoPlay
             muted
             playsInline
-            className="absolute inset-0 h-full w-full object-contain"
+            className="hidden"
             aria-hidden="true"
           />
-          <FaceTrackingOverlay
-            faces={trackingFaces}
-            width={videoSize?.width}
-            height={videoSize?.height}
-          />
         </>
-      )}
-
-      <div
-        className={cx(
-          'live-ai-grid pointer-events-none absolute inset-0',
-          fullScreen ? 'opacity-15' : 'opacity-50',
-        )}
-        aria-hidden="true"
-      />
-      {!fullScreen && (
-        <div
-          className="live-scan-beam pointer-events-none absolute inset-x-0 z-10"
-          aria-hidden="true"
-        />
       )}
 
       <div
