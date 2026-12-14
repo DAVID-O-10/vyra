@@ -1,5 +1,6 @@
 import { AUDIO_LIMITS } from './constants'
 import { clamp } from './format'
+import { normalizeBeat } from './beat'
 
 /*
  * One optional music bed. The picture never depends on it: with no track the
@@ -44,6 +45,9 @@ export function describeAudio(audio) {
     volume: Number.isFinite(audio.volume) ? audio.volume : AUDIO_DEFAULTS.volume,
     fadeIn: Number.isFinite(audio.fadeIn) ? audio.fadeIn : AUDIO_DEFAULTS.fadeIn,
     fadeOut: Number.isFinite(audio.fadeOut) ? audio.fadeOut : AUDIO_DEFAULTS.fadeOut,
+    // The detected beat grid, or null when the track has no clear pulse. It is
+    // part of the descriptor so preview, export and a server render agree.
+    beat: normalizeBeat(audio.beat),
   }
 }
 

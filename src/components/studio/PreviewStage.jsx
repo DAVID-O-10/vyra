@@ -57,12 +57,19 @@ export function PreviewStage({
   const audioFile = audio?.file ?? null
   const audioBuffer = audio?.buffer ?? null
   const audioIdRef = useRef(audioId)
+  // The take can be retimed in place — beat-aligned entrances shorten or extend
+  // it without remounting the stage — so the play loop reads the live length.
+  const durationRef = useRef(manifest.duration)
   const audioErrorMessage =
     audioError && audioError.id === audioId ? audioError.message : null
 
   useEffect(() => {
     audioIdRef.current = audioId
   }, [audioId])
+
+  useEffect(() => {
+    durationRef.current = manifest.duration
+  }, [manifest.duration])
 
   useEffect(() => {
     mutedRef.current = muted
@@ -117,17 +124,18 @@ export function PreviewStage({
         (performance.now() - clockRef.current.start) / 1000 + clockRef.current.offset
       // The take ends when its last clip does. Stop on the final frame instead
       // of looping; the play button restarts from the top.
-      if (elapsed >= manifest.duration) {
-        timeRef.current = manifest.duration
-        renderer.draw(manifest.duration)
-        transport.tick(manifest.duration)
+      const duration = durationRef.current
+      if (elapsed >= duration) {
+        timeRef.current = duration
+        renderer.draw(duration)
+        transport.tick(duration)
         transport.pause()
-        setTime(manifest.duration)
+        setTime(duration)
         playingRef.current = false
         cancelAnimationFrame(rafRef.current)
         renderer.pause()
         setPlaying(false)
-        onPlaybackState?.({ time: manifest.duration, playing: false })
+        onPlaybackState?.({ time: duration, playing: false })
         return
       }
       const t = Math.max(0, elapsed)

@@ -2,7 +2,9 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { expect, test } from '@playwright/test'
 import { buildComposition } from '../src/engine/arrange.js'
+import { detectTempo } from '../src/engine/tempo.js'
 import { audioGainAt, bedOffset, normalizeAudioSettings } from '../src/lib/audio.js'
+import { nextBeatAt, normalizeBeat } from '../src/lib/beat.js'
 
 const CLIP = path.resolve('tests/fixtures/sample.mp4')
 const HEADLINE = 'EVERY FRAME A MEMORY'
@@ -96,8 +98,50 @@ function makeWavBuffer(seconds = 6, sampleRate = 44_100, frequency = 220) {
   return buffer
 }
 
+// A rhythmic WAV: a short decaying knock on every beat of a known tempo.
+function makeBeatWavBuffer({
+  seconds = 6,
+  sampleRate = 44_100,
+  bpm = 120,
+  offset = 0.05,
+} = {}) {
+  const frames = Math.floor(seconds * sampleRate)
+  const dataSize = frames * 2
+  const buffer = Buffer.alloc(44 + dataSize)
+  buffer.write('RIFF', 0)
+  buffer.writeUInt32LE(36 + dataSize, 4)
+  buffer.write('WAVE', 8)
+  buffer.write('fmt ', 12)
+  buffer.writeUInt32LE(16, 16)
+  buffer.writeUInt16LE(1, 20)
+  buffer.writeUInt16LE(1, 22)
+  buffer.writeUInt32LE(sampleRate, 24)
+  buffer.writeUInt32LE(sampleRate * 2, 28)
+  buffer.writeUInt16LE(2, 32)
+  buffer.writeUInt16LE(16, 34)
+  buffer.write('data', 36)
+  buffer.writeUInt32LE(dataSize, 40)
+  const samples = new Float32Array(frames)
+  const period = 60 / bpm
+  for (let at = offset; at < seconds; at += period) {
+    const start = Math.round(at * sampleRate)
+    const span = Math.round(0.05 * sampleRate)
+    for (let i = 0; i < span && start + i < frames; i += 1) {
+      const env = Math.exp(-i / (span / 4))
+      samples[start + i] += Math.sin((2 * Math.PI * 90 * i) / sampleRate) * env * 0.9
+    }
+  }
+  for (let i = 0; i < frames; i += 1) {
+    const value = Math.max(-1, Math.min(1, samples[i]))
+    buffer.writeInt16LE(Math.round(value * 32767), 44 + i * 2)
+  }
+  return buffer
+}
+
 const BED = makeWavBuffer()
 const BED_NAME = 'night-drive.wav'
+const PULSE = makeBeatWavBuffer()
+const PULSE_NAME = 'pulse-120.wav'
 
 async function addMusic(page) {
   await page.locator('input[aria-label="Add a music track"]').setInputFiles({
@@ -106,6 +150,15 @@ async function addMusic(page) {
     buffer: BED,
   })
   await expect(page.getByText(BED_NAME)).toBeVisible({ timeout: 45_000 })
+}
+
+async function addPulse(page) {
+  await page.locator('input[aria-label="Add a music track"]').setInputFiles({
+    name: PULSE_NAME,
+    mimeType: 'audio/wav',
+    buffer: PULSE,
+  })
+  await expect(page.getByText(PULSE_NAME)).toBeVisible({ timeout: 45_000 })
 }
 
 const pictureOf = (page) =>
@@ -809,6 +862,144 @@ test('loops a trimmed bed and lands its fades on the take', () => {
   expect(normalized.fadeIn).toBe(0)
 })
 
+function clickBuffer({ bpm = 120, offset = 0.05, seconds = 8, sampleRate = 48_000 }) {
+  const length = Math.round(seconds * sampleRate)
+  const data = new Float32Array(length)
+  const period = 60 / bpm
+  for (let at = offset; at < seconds; at += period) {
+    const start = Math.round(at * sampleRate)
+    const span = Math.round(0.05 * sampleRate)
+    for (let i = 0; i < span && start + i < length; i += 1) {
+      const env = Math.exp(-i / (span / 4))
+      data[start + i] += Math.sin((2 * Math.PI * 90 * i) / sampleRate) * env * 0.9
+    }
+  }
+  return {
+    sampleRate,
+    length,
+    duration: seconds,
+    numberOfChannels: 1,
+    getChannelData: () => data,
+  }
+}
+
+test('reads tempo and phase from a rhythmic track and ignores a steady tone', () => {
+  const fast = detectTempo(clickBuffer({ bpm: 120, offset: 0.05 }))
+  expect(fast).not.toBeNull()
+  expect(Math.abs(fast.bpm - 120)).toBeLessThan(1.5)
+  expect(Math.abs(fast.offset - 0.05)).toBeLessThan(0.03)
+
+  const slow = detectTempo(clickBuffer({ bpm: 90, offset: 0.2 }))
+  expect(slow).not.toBeNull()
+  expect(Math.abs(slow.bpm - 90)).toBeLessThan(1.5)
+  expect(Math.abs(slow.offset - 0.2)).toBeLessThan(0.03)
+
+  const length = 48_000 * 4
+  const tone = new Float32Array(length)
+  for (let i = 0; i < length; i += 1) {
+    tone[i] = Math.sin((2 * Math.PI * 220 * i) / 48_000) * 0.55
+  }
+  const steady = {
+    sampleRate: 48_000,
+    length,
+    duration: 4,
+    numberOfChannels: 1,
+    getChannelData: () => tone,
+  }
+  expect(detectTempo(steady)).toBeNull()
+})
+
+test('keeps the beat grid in phase across a loop and a trim', () => {
+  const grid = { bpm: 100, period: 0.6, offset: 0.1 }
+  const looped = { duration: 2, trimStart: 0, loop: true }
+  expect(nextBeatAt(0, grid, looped)).toBeCloseTo(0.1, 6)
+  expect(nextBeatAt(1.91, grid, looped)).toBeCloseTo(2.1, 6)
+  expect(nextBeatAt(2.1, grid, looped)).toBeCloseTo(2.1, 6)
+
+  const trimmed = { duration: 2, trimStart: 0.35, loop: false }
+  expect(nextBeatAt(0, grid, trimmed)).toBeCloseTo(0.35, 6)
+  expect(nextBeatAt(0.36, grid, trimmed)).toBeCloseTo(0.95, 6)
+  expect(nextBeatAt(1.6, grid, trimmed)).toBeNull()
+
+  // Near-zero phases fold to zero so a track that opens on a beat does too.
+  expect(normalizeBeat({ bpm: 119.8, period: 0.5009, offset: 0.49 }).offset).toBe(0)
+})
+
+test('lands entrances on consecutive beats without moving the layout', () => {
+  const clips = [3.5, 4.2, 5.1].map((duration, index) => makeClip(index, duration))
+  const bed = {
+    id: 'track-1',
+    name: 'pulse.wav',
+    duration: 30,
+    trimStart: 0,
+    loop: true,
+    volume: 1,
+    fadeIn: 0.4,
+    fadeOut: 0.6,
+    beat: { bpm: 120, offset: 0.1, period: 0.5 },
+  }
+
+  const plain = buildComposition({ clips, headline: 'H', subtitle: 'S', nonce: 3 })
+  const synced = buildComposition({ clips, headline: 'H', subtitle: 'S', nonce: 3, audio: bed })
+
+  // Same seed, lanes, paths and motion curves; only the clock changes.
+  expect(synced.seed).toBe(plain.seed)
+  expect(synced.audio.beat).toEqual({ bpm: 120, offset: 0.1, period: 0.5 })
+  for (let index = 0; index < plain.frames.length; index += 1) {
+    for (const key of ['lane', 'assetId', 'x', 'y', 'w', 'h', 'ax', 'ay', 'spin']) {
+      expect(synced.frames[index][key]).toBe(plain.frames[index][key])
+    }
+  }
+
+  const opening = synced.frames
+    .slice(0, 3)
+    .map((frame) => frame.enterAt)
+    .sort((a, b) => a - b)
+  expect(opening[0]).toBeCloseTo(0.1, 3)
+  expect(opening[1] - opening[0]).toBeCloseTo(0.5, 3)
+  expect(opening[2] - opening[1]).toBeCloseTo(0.5, 3)
+
+  // A trimmed track starts its grid at the first audible beat.
+  const trimmed = buildComposition({
+    clips,
+    headline: 'H',
+    subtitle: 'S',
+    nonce: 3,
+    audio: { ...bed, trimStart: 0.3 },
+  })
+  const firstTrimmed = Math.min(
+    ...trimmed.frames.slice(0, 3).map((frame) => frame.enterAt),
+  )
+  expect(firstTrimmed).toBeCloseTo(0.3, 3)
+
+  // Handovers land on the grid too, across a longer queue.
+  const many = Array.from({ length: 6 }, (_, index) => makeClip(index, 2.2))
+  const queued = buildComposition({
+    clips: many,
+    headline: 'H',
+    subtitle: 'S',
+    nonce: 4,
+    audio: bed,
+  })
+  for (const frame of queued.frames) {
+    const position = (frame.enterAt - 0.1) / 0.5
+    expect(Math.abs(position - Math.round(position))).toBeLessThan(0.01)
+  }
+
+  // Without a detected pulse the original stagger and take are untouched.
+  const silent = buildComposition({
+    clips,
+    headline: 'H',
+    subtitle: 'S',
+    nonce: 3,
+    audio: { ...bed, beat: null },
+  })
+  expect(silent.frames.map((frame) => frame.enterAt)).toEqual(
+    plain.frames.map((frame) => frame.enterAt),
+  )
+  expect(silent.duration).toBe(plain.duration)
+})
+
 test('keeps the master silent when no track is attached', async ({ page }) => {
   test.setTimeout(300_000)
   await openStudio(page)
@@ -860,6 +1051,7 @@ test('adds a music bed without moving a single frame', async ({ page }) => {
   expect(descriptor.trimStart).toBe(0)
   // Only the descriptor reaches the manifest: no blob, no decoded buffer.
   expect(Object.keys(descriptor).sort()).toEqual([
+    'beat',
     'duration',
     'fadeIn',
     'fadeOut',
@@ -869,6 +1061,8 @@ test('adds a music bed without moving a single frame', async ({ page }) => {
     'trimStart',
     'volume',
   ])
+  // A steady tone has no pulse, so the timing is untouched as well.
+  expect(descriptor.beat).toBeNull()
 
   // Same seed, same lanes, same motion curves: the bed is an overlay.
   expect(await page.evaluate(() => window.__vyraRenderer.manifest.id)).toBe(id)
@@ -878,6 +1072,47 @@ test('adds a music bed without moving a single frame', async ({ page }) => {
   await page.getByRole('button', { name: 'Mute preview music' }).click()
   await expect(page.getByText('MUTED IN PREVIEW')).toBeVisible()
   expect(await page.evaluate(() => window.__vyraRenderer.manifest.audio.volume)).toBe(1)
+  expect(await pictureOf(page)).toEqual(before)
+})
+
+test('enters every card on the beat when the track has a pulse', async ({ page }) => {
+  test.setTimeout(180_000)
+  await openStudio(page)
+  await compose(page, { clipCount: 3 })
+  const before = await pictureOf(page)
+  const id = await page.evaluate(() => window.__vyraRenderer.manifest.id)
+
+  await addPulse(page)
+  await expect(page.getByText('120 BPM', { exact: true })).toBeVisible()
+
+  const beat = await page.evaluate(() => window.__vyraRenderer.manifest.audio.beat)
+  expect(beat).not.toBeNull()
+  expect(Math.abs(beat.bpm - 120)).toBeLessThan(1.5)
+  expect(Math.abs(beat.offset - 0.05)).toBeLessThan(0.03)
+
+  const after = await pictureOf(page)
+  // The seed, lanes and paths never move; only the entrance clock follows the
+  // music.
+  expect(await page.evaluate(() => window.__vyraRenderer.manifest.id)).toBe(id)
+  for (let index = 0; index < before.length; index += 1) {
+    expect(after[index].lane).toBe(before[index].lane)
+    expect(after[index].assetId).toBe(before[index].assetId)
+    for (const key of ['x', 'y', 'w', 'h']) {
+      expect(after[index][key]).toBe(before[index][key])
+    }
+  }
+
+  const opening = after
+    .slice(0, 3)
+    .map((frame) => frame.enterAt)
+    .sort((a, b) => a - b)
+  expect(opening[0]).toBeCloseTo(beat.offset, 2)
+  expect(opening[1] - opening[0]).toBeCloseTo(beat.period, 2)
+  expect(opening[2] - opening[1]).toBeCloseTo(beat.period, 2)
+
+  // Taking the track away returns the original stagger and the original take.
+  await page.getByRole('button', { name: 'Remove music track' }).click()
+  await expect(page.getByText('SILENT').first()).toBeVisible()
   expect(await pictureOf(page)).toEqual(before)
 })
 
@@ -906,7 +1141,7 @@ test('restores the music bed with the draft', async ({ page }) => {
   test.setTimeout(180_000)
   await openStudio(page)
   await compose(page)
-  await addMusic(page)
+  await addPulse(page)
 
   const stored = (store) =>
     page.evaluate(
@@ -933,13 +1168,17 @@ test('restores the music bed with the draft', async ({ page }) => {
   await page.getByRole('button', { name: /start a composition/i }).first().click()
 
   await expect(page.getByText('COMPOSITION READY')).toBeVisible({ timeout: 60_000 })
-  await expect(page.getByText(BED_NAME)).toBeVisible({ timeout: 30_000 })
+  await expect(page.getByText(PULSE_NAME)).toBeVisible({ timeout: 30_000 })
   await expect(page.getByText('AAC 48K')).toBeVisible()
   await expect
     .poll(() => page.evaluate(() => window.__vyraRenderer?.manifest?.audio?.name))
-    .toBe(BED_NAME)
-  // The settings travel with the blob.
+    .toBe(PULSE_NAME)
+  // The settings and the detected tempo travel with the blob.
   expect(
     await page.evaluate(() => window.__vyraRenderer.manifest.audio.loop),
   ).toBe(true)
+  expect(
+    await page.evaluate(() => window.__vyraRenderer.manifest.audio.beat?.bpm),
+  ).toBeGreaterThan(118)
+  await expect(page.getByText('120 BPM', { exact: true })).toBeVisible()
 })

@@ -14,7 +14,7 @@ function rangeFill(value, min, max) {
   }
 }
 
-function Waveform({ peaks, trimStart, duration }) {
+function Waveform({ peaks, trimStart, duration, beat }) {
   const canvasRef = useRef(null)
 
   useEffect(() => {
@@ -59,13 +59,24 @@ function Waveform({ peaks, trimStart, duration }) {
         ctx.fillStyle = 'rgba(244, 245, 250, 0.6)'
         ctx.fillRect(start * width, 0, 1, height)
       }
+
+      // Beat ticks along the foot of the waveform, when they would stay legible.
+      if (beat?.period > 0 && duration > 0) {
+        const gap = (beat.period / duration) * width
+        if (gap >= 3) {
+          ctx.fillStyle = 'rgba(244, 245, 250, 0.24)'
+          for (let at = beat.offset; at < duration; at += beat.period) {
+            ctx.fillRect(Math.round((at / duration) * width), height - 3, 1, 3)
+          }
+        }
+      }
     }
 
     draw()
     const observer = new ResizeObserver(draw)
     observer.observe(canvas)
     return () => observer.disconnect()
-  }, [peaks, trimStart, duration])
+  }, [peaks, trimStart, duration, beat])
 
   return <canvas ref={canvasRef} className="h-14 w-full" aria-hidden="true" />
 }
@@ -230,13 +241,33 @@ export function SoundPanel({
       </div>
 
       <div className="px-3 pt-3">
-        <Waveform peaks={audio.peaks} trimStart={audio.trimStart} duration={audio.duration} />
+        <Waveform
+          peaks={audio.peaks}
+          trimStart={audio.trimStart}
+          duration={audio.duration}
+          beat={audio.beat}
+        />
         <div className="mt-1.5 flex items-baseline justify-between gap-2">
           <span className="mono-meta text-[9px] text-steel/40">
             {formatDuration(audio.duration)}
           </span>
-          <span className="mono-meta text-[9px] text-steel/40">
-            {muted ? 'MUTED IN PREVIEW' : 'AUDIBLE IN PREVIEW'}
+          <span className="flex items-baseline gap-1.5">
+            {audio.beat && (
+              <>
+                <span
+                  className="mono-meta text-[9px] tabular-nums tracking-[0.14em] text-signal/75"
+                  title="Cards enter on consecutive beats"
+                >
+                  {Math.round(audio.beat.bpm)} BPM
+                </span>
+                <span className="mono-meta text-[9px] text-steel/25" aria-hidden="true">
+                  /
+                </span>
+              </>
+            )}
+            <span className="mono-meta text-[9px] text-steel/40">
+              {muted ? 'MUTED IN PREVIEW' : 'AUDIBLE IN PREVIEW'}
+            </span>
           </span>
         </div>
       </div>

@@ -1,5 +1,6 @@
 import { AUDIO_LIMITS } from '../lib/constants'
 import { normalizeAudioSettings } from '../lib/audio'
+import { detectTempo } from './tempo'
 
 /*
  * Browser-side audio. Decoding and mixing happen locally and never touch a
@@ -159,6 +160,8 @@ export async function analyzeAudioFile(file) {
     sampleRate: buffer.sampleRate,
     channels: buffer.numberOfChannels,
     peaks: computePeaks(buffer),
+    // Tempo is read once from the decoded file and travels with the track.
+    beat: detectTempo(buffer),
     file,
     buffer,
   }

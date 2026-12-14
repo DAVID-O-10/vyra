@@ -128,6 +128,7 @@ function serializeAudio(audio) {
     sampleRate: audio.sampleRate,
     channels: audio.channels,
     peaks: audio.peaks,
+    beat: audio.beat ?? null,
     trimStart: audio.trimStart,
     loop: audio.loop,
     volume: audio.volume,

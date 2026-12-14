@@ -1,5 +1,6 @@
 import { COMPOSITION } from '../lib/constants'
 import { describeAudio } from '../lib/audio'
+import { nextBeatAt, normalizeBeat } from '../lib/beat'
 import { resolveFormat } from '../lib/formats'
 import { clamp } from '../lib/format'
 import { hashString, mulberry32 } from './random'
@@ -62,7 +63,44 @@ export function buildComposition({
   const frameCount = Math.min(MAX_FRAMES, ranked.length)
   const lanes = frameCount
   const order = laneOrder(frameCount)
-  const laneEnter = new Map(order.map((lane, index) => [lane, 0.05 + index * BEAT]))
+
+  /*
+   * When the bed has a clear pulse, the wall assembles on the music: the centre
+   * card opens on the first beat that is audible in the take, and each plate
+   * follows one beat later. Handovers land on beats too, so a lane waits for
+   * the next pulse instead of cutting in just after the picture ends. With no
+   * track — or a track with no detectable pulse — the original sixteenth-note
+   * stagger is used and the take is exactly as before.
+   */
+  const beat = normalizeBeat(audio?.beat)
+  const bed = beat
+    ? {
+        duration: Number(audio?.duration) || 0,
+        trimStart: Number(audio?.trimStart) || 0,
+        loop: audio?.loop !== false,
+      }
+    : null
+
+  const enterOn = (time) => {
+    if (beat) {
+      const next = nextBeatAt(time, beat, bed)
+      if (next != null) return +next.toFixed(3)
+    }
+    return beatAt(time)
+  }
+
+  const laneEnter = new Map()
+  let opening = 0
+  order.forEach((lane, index) => {
+    if (beat) {
+      // 1 ms past the previous entrance reaches the following beat, not the
+      // same one, even when the bed wraps between cards.
+      opening = index === 0 ? enterOn(0) : enterOn(opening + 0.001)
+    } else {
+      opening = 0.05 + index * BEAT
+    }
+    laneEnter.set(lane, opening)
+  })
 
   /*
    * Deal every clip onto a lane before planning the paths. The schedule depends
@@ -103,7 +141,7 @@ export function buildComposition({
     for (const candidate of order) {
       if (laneBusy.get(candidate) < laneBusy.get(lane)) lane = candidate
     }
-    deal(ranked[next], lane, beatAt(laneBusy.get(lane) + HANDOVER))
+    deal(ranked[next], lane, enterOn(laneBusy.get(lane) + HANDOVER))
   }
 
   const takeEnd = Math.max(...slots.map((slot) => slot.end))

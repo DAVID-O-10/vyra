@@ -308,8 +308,10 @@ export function Studio() {
   const audioBytes = audio?.file?.size ?? 0
 
   const clipsRef = useRef(clips)
+  const audioRef = useRef(audio)
   const resetTimer = useRef(null)
   const noteTimer = useRef(null)
+  const retimeTimer = useRef(null)
   const outputWindowRef = useRef(null)
   const outputChannelRef = useRef(null)
   const outputFramesRef = useRef([])
@@ -343,6 +345,10 @@ export function Studio() {
   useEffect(() => {
     clipsRef.current = clips
   }, [clips])
+
+  useEffect(() => {
+    audioRef.current = audio
+  }, [audio])
 
   const stopOutputPeer = useCallback(() => {
     outputPeerAttemptRef.current += 1
@@ -617,6 +623,7 @@ export function Studio() {
                 volume: savedSettings.volume ?? AUDIO_DEFAULTS.volume,
                 fadeIn: savedSettings.fadeIn ?? AUDIO_DEFAULTS.fadeIn,
                 fadeOut: savedSettings.fadeOut ?? AUDIO_DEFAULTS.fadeOut,
+                beat: savedSettings.beat ?? restoredTrack.beat ?? null,
               }
             : {}),
         }
@@ -717,6 +724,13 @@ export function Studio() {
     window.addEventListener('beforeunload', handler)
     return () => window.removeEventListener('beforeunload', handler)
   }, [clips.length])
+
+  useEffect(
+    () => () => {
+      if (retimeTimer.current) clearTimeout(retimeTimer.current)
+    },
+    [],
+  )
 
   const format = resolveFormat(DEFAULT_FORMAT)
   const activeTypeStyle =
@@ -832,6 +846,49 @@ export function Studio() {
     setStatus('idle')
   }
 
+  /*
+   * A bed can change the clock: a detected pulse moves the entrances onto
+   * consecutive beats and changes the take's length. Rebuild the arrangement
+   * with the same seed (so the stage never remounts), keeping the current
+   * composition when it cannot be rebuilt. Volume and fades do not move a
+   * frame, so they only travel in the descriptor.
+   */
+  const recomposeForAudio = (nextAudio) => {
+    if (!manifest) return
+    try {
+      setManifest(
+        buildComposition({
+          clips,
+          headline,
+          subtitle,
+          nonce,
+          typeStyle,
+          look,
+          audio: describeAudio(nextAudio),
+        }),
+      )
+    } catch {
+      // Keep the current composition if the brief cannot be rebuilt.
+    }
+  }
+
+  // Trimming and looping are dragged; rebuild after the knob settles rather
+  // than re-planning the whole wall on every pointer move. Read the latest
+  // settings when the timer fires, so an overlapping level change is kept.
+  const retimeForAudio = () => {
+    if (retimeTimer.current) clearTimeout(retimeTimer.current)
+    retimeTimer.current = setTimeout(() => {
+      retimeTimer.current = null
+      recomposeForAudio(audioRef.current)
+    }, 160)
+  }
+
+  const cancelRetime = () => {
+    if (!retimeTimer.current) return
+    clearTimeout(retimeTimer.current)
+    retimeTimer.current = null
+  }
+
   const handleAudioFile = async (file) => {
     if (!file || working || audioReading) return
     const invalid = validateAudioFile(file)
@@ -846,9 +903,8 @@ export function Studio() {
       const next = { ...track, ...AUDIO_DEFAULTS }
       setAudio(next)
       setAudioMuted(false)
-      setManifest((previous) =>
-        previous ? { ...previous, audio: describeAudio(next) } : previous,
-      )
+      cancelRetime()
+      recomposeForAudio(next)
     } catch (cause) {
       setAudioError(
         cause instanceof Error ? cause.message : 'This track could not be read.',
@@ -862,6 +918,13 @@ export function Studio() {
     if (!audio || working) return
     const next = { ...audio, ...patch }
     setAudio(next)
+    const timingChanged =
+      (patch.trimStart !== undefined && patch.trimStart !== audio.trimStart) ||
+      (patch.loop !== undefined && patch.loop !== audio.loop)
+    if (timingChanged && manifest) {
+      retimeForAudio()
+      return
+    }
     setManifest((previous) =>
       previous ? { ...previous, audio: describeAudio(next) } : previous,
     )
@@ -869,14 +932,16 @@ export function Studio() {
 
   const handleAudioRemove = () => {
     if (working) return
+    cancelRetime()
     setAudio(null)
     setAudioMuted(false)
     setAudioError('')
-    setManifest((previous) => (previous ? { ...previous, audio: null } : previous))
+    recomposeForAudio(null)
   }
 
   const handleCreate = async () => {
     if (!canCreate) return
+    cancelRetime()
     setErrors([])
     setDraftNote('')
     setStatus('working')
@@ -923,6 +988,7 @@ export function Studio() {
 
   const handleReshuffle = () => {
     if (!manifest || working) return
+    cancelRetime()
     const next = nonce + 1
     setNonce(next)
     setManifest(
@@ -998,6 +1064,7 @@ export function Studio() {
       return
     }
     if (resetTimer.current) clearTimeout(resetTimer.current)
+    cancelRetime()
     setConfirmReset(false)
     clipsRef.current.forEach(releaseClip)
     clearDraft()
@@ -1166,7 +1233,14 @@ export function Studio() {
                         ['FORMAT', `${manifest.formatLabel} / ${manifest.width}×${manifest.height}`],
                         ['TYPE', activeTypeStyle.label],
                         ['LOOK', activeLook.label],
-                        ['SOUND', audio ? `${formatDuration(audio.duration)} BED` : 'SILENT'],
+                        [
+                          'SOUND',
+                          audio
+                            ? audio.beat
+                              ? `${Math.round(audio.beat.bpm)} BPM BED`
+                              : `${formatDuration(audio.duration)} BED`
+                            : 'SILENT',
+                        ],
                         ['STAGE', 'FRAMES ON BLACK'],
                         ['MOTION', 'CLIP-LED DRIFT'],
                         ['FRAMES', String(manifest.frameCount).padStart(2, '0')],
