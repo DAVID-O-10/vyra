@@ -6,9 +6,10 @@
  * the studio keeps working without persistence.
  */
 const DB_NAME = 'vyra-studio'
-const DB_VERSION = 1
+const DB_VERSION = 2
 const CLIPS_STORE = 'clips'
 const SESSION_STORE = 'session'
+const AUDIO_STORE = 'audio'
 const KEY = 'current'
 
 export const DRAFT_BLOB_CAP = 480 * 1024 * 1024
@@ -24,6 +25,7 @@ function openDb() {
       const db = request.result
       if (!db.objectStoreNames.contains(CLIPS_STORE)) db.createObjectStore(CLIPS_STORE)
       if (!db.objectStoreNames.contains(SESSION_STORE)) db.createObjectStore(SESSION_STORE)
+      if (!db.objectStoreNames.contains(AUDIO_STORE)) db.createObjectStore(AUDIO_STORE)
     }
     request.onsuccess = () => resolve(request.result)
     request.onerror = () => reject(request.error ?? new Error('Could not open draft storage.'))
@@ -59,8 +61,8 @@ function read(store) {
   )
 }
 
-function serializeClips(clips) {
-  let budget = DRAFT_BLOB_CAP
+function serializeClips(clips, reserveBytes = 0) {
+  let budget = Math.max(0, DRAFT_BLOB_CAP - Math.max(0, reserveBytes))
   return clips.map((clip) => {
     const file = clip.file
     const keepBlob = Boolean(file && file.size) && budget >= file.size
@@ -106,9 +108,44 @@ export function hydrateClips(records) {
   return { clips, missing }
 }
 
-export async function saveDraftClips(clips) {
+export async function saveDraftClips(clips, reserveBytes = 0) {
   try {
-    await write(CLIPS_STORE, serializeClips(clips))
+    await write(CLIPS_STORE, serializeClips(clips, reserveBytes))
+    return true
+  } catch {
+    return false
+  }
+}
+
+function serializeAudio(audio) {
+  if (!audio?.file) return null
+  return {
+    id: audio.id,
+    name: audio.name,
+    size: audio.size,
+    type: audio.type,
+    duration: audio.duration,
+    sampleRate: audio.sampleRate,
+    channels: audio.channels,
+    peaks: audio.peaks,
+    trimStart: audio.trimStart,
+    loop: audio.loop,
+    volume: audio.volume,
+    fadeIn: audio.fadeIn,
+    fadeOut: audio.fadeOut,
+    blob: audio.file,
+  }
+}
+
+export function hydrateAudio(record) {
+  if (!record?.blob) return null
+  const { blob, ...meta } = record
+  return { ...meta, file: blob, buffer: null }
+}
+
+export async function saveDraftAudio(audio) {
+  try {
+    await write(AUDIO_STORE, serializeAudio(audio))
     return true
   } catch {
     return false
@@ -126,10 +163,14 @@ export async function saveDraftSession(session) {
 
 export async function loadDraft() {
   try {
-    const [clips, session] = await Promise.all([read(CLIPS_STORE), read(SESSION_STORE)])
-    return { clips: clips ?? [], session: session ?? null }
+    const [clips, session, audio] = await Promise.all([
+      read(CLIPS_STORE),
+      read(SESSION_STORE),
+      read(AUDIO_STORE),
+    ])
+    return { clips: clips ?? [], session: session ?? null, audio: audio ?? null }
   } catch {
-    return { clips: [], session: null }
+    return { clips: [], session: null, audio: null }
   }
 }
 
@@ -137,9 +178,10 @@ export async function clearDraft() {
   try {
     const db = await openDb()
     await new Promise((resolve) => {
-      const tx = db.transaction([CLIPS_STORE, SESSION_STORE], 'readwrite')
+      const tx = db.transaction([CLIPS_STORE, SESSION_STORE, AUDIO_STORE], 'readwrite')
       tx.objectStore(CLIPS_STORE).delete(KEY)
       tx.objectStore(SESSION_STORE).delete(KEY)
+      tx.objectStore(AUDIO_STORE).delete(KEY)
       tx.oncomplete = resolve
       tx.onerror = resolve
       tx.onabort = resolve

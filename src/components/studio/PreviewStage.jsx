@@ -3,6 +3,7 @@ import { Check, Download, Pause, Play, RefreshCw } from 'lucide-react'
 import { resolveFormat, previewFor } from '../../lib/formats'
 import { dateStamp, formatTimecode, slugify } from '../../lib/format'
 import { downloadBlob, exportComposition, getExportCapability } from '../../engine/exportMp4'
+import { AudioTransport } from '../../engine/audioTransport'
 import { CompositionRenderer } from '../../engine/renderer'
 import { Button } from '../ui/Button'
 import { CornerTicks } from '../ui/CornerTicks'
@@ -12,6 +13,8 @@ import { LiveFaceStage } from './LiveFaceCapture'
 export function PreviewStage({
   manifest,
   clips,
+  audio = null,
+  muted = false,
   onReshuffle,
   onPrepared,
   liveCapture,
@@ -31,6 +34,8 @@ export function PreviewStage({
   const clockRef = useRef({ start: 0, offset: 0 })
   const timeRef = useRef(0)
   const playingRef = useRef(false)
+  const transportRef = useRef(null)
+  const mutedRef = useRef(muted)
   const preparedRef = useRef(onPrepared)
   useEffect(() => {
     preparedRef.current = onPrepared
@@ -42,12 +47,27 @@ export function PreviewStage({
   const [playing, setPlaying] = useState(false)
   const [preparing, setPreparing] = useState(true)
   const [error, setError] = useState(null)
+  const [audioError, setAudioError] = useState(null)
   const [exportState, setExportState] = useState({ status: 'idle', progress: 0, eta: null })
-
   const format = resolveFormat(manifest.format)
   const preview = previewFor(manifest.format)
   const capability = getExportCapability()
   const sources = clips.map((clip) => ({ id: clip.id, src: clip.src }))
+  const audioId = audio?.id ?? null
+  const audioFile = audio?.file ?? null
+  const audioBuffer = audio?.buffer ?? null
+  const audioIdRef = useRef(audioId)
+  const audioErrorMessage =
+    audioError && audioError.id === audioId ? audioError.message : null
+
+  useEffect(() => {
+    audioIdRef.current = audioId
+  }, [audioId])
+
+  useEffect(() => {
+    mutedRef.current = muted
+    transportRef.current?.setMuted(muted)
+  }, [muted])
 
   useEffect(() => {
     let cancelled = false
@@ -76,6 +96,20 @@ export function PreviewStage({
     renderer.canvas.style.height = '100%'
     container.replaceChildren(renderer.canvas)
 
+    const transport = new AudioTransport({
+      onError: (cause) => {
+        if (cancelled) return
+        setAudioError({
+          id: audioIdRef.current,
+          message:
+            cause instanceof Error ? cause.message : 'The music track could not be decoded.',
+        })
+      },
+    })
+    transportRef.current = transport
+    transport.setMuted(mutedRef.current)
+    transport.setSettings(manifest.audio, manifest.duration)
+
     let lastReport = 0
     const loop = () => {
       if (!playingRef.current) return
@@ -86,6 +120,8 @@ export function PreviewStage({
       if (elapsed >= manifest.duration) {
         timeRef.current = manifest.duration
         renderer.draw(manifest.duration)
+        transport.tick(manifest.duration)
+        transport.pause()
         setTime(manifest.duration)
         playingRef.current = false
         cancelAnimationFrame(rafRef.current)
@@ -97,6 +133,7 @@ export function PreviewStage({
       const t = Math.max(0, elapsed)
       timeRef.current = t
       renderer.draw(t)
+      transport.tick(t)
       const now = performance.now()
       if (now - lastReport > 90) {
         setTime(t)
@@ -119,6 +156,7 @@ export function PreviewStage({
         clockRef.current = { start: performance.now(), offset: 0 }
         playingRef.current = true
         setPlaying(true)
+        transport.playAt(0)
         onPlaybackState?.({ time: 0, playing: true })
         rafRef.current = requestAnimationFrame(loop)
         preparedRef.current?.()
@@ -141,6 +179,9 @@ export function PreviewStage({
       cancelled = true
       playingRef.current = false
       cancelAnimationFrame(rafRef.current)
+      transport.pause()
+      transport.destroy()
+      if (transportRef.current === transport) transportRef.current = null
       container.replaceChildren()
       renderer.destroy()
       rendererRef.current = null
@@ -160,7 +201,20 @@ export function PreviewStage({
     if (!renderer?.ready) return
     renderer.updateManifest(manifest)
     renderer.draw(timeRef.current)
+    transportRef.current?.setSettings(manifest.audio, manifest.duration)
   }, [manifest])
+
+  // A track added after the composition is ready loads into the live transport
+  // without remounting the stage or restarting the picture.
+  useEffect(() => {
+    const transport = transportRef.current
+    if (!transport) return
+    if (!audioId) {
+      transport.loadTrack(null)
+      return
+    }
+    transport.loadTrack({ id: audioId, file: audioFile, buffer: audioBuffer })
+  }, [audioId, audioFile, audioBuffer])
 
   const togglePlay = useCallback(() => {
     const renderer = rendererRef.current
@@ -169,6 +223,7 @@ export function PreviewStage({
       playingRef.current = false
       cancelAnimationFrame(rafRef.current)
       renderer.pause()
+      transportRef.current?.pause()
       setPlaying(false)
       onPlaybackState?.({ time: timeRef.current, playing: false })
       return
@@ -178,6 +233,7 @@ export function PreviewStage({
     timeRef.current = start
     setTime(start)
     renderer.resume()
+    transportRef.current?.playAt(start)
     clockRef.current = { start: performance.now(), offset: start }
     playingRef.current = true
     setPlaying(true)
@@ -191,6 +247,7 @@ export function PreviewStage({
     timeRef.current = value
     setTime(value)
     renderer.draw(value)
+    transportRef.current?.seek(value)
     onPlaybackState?.({ time: value, playing: playingRef.current })
     if (playingRef.current) {
       clockRef.current = { start: performance.now(), offset: value }
@@ -199,6 +256,7 @@ export function PreviewStage({
 
   const commitSeek = useCallback(() => {
     rendererRef.current?.seek(timeRef.current)
+    transportRef.current?.seek(timeRef.current)
   }, [])
 
   const handleExport = async () => {
@@ -212,6 +270,7 @@ export function PreviewStage({
       playingRef.current = false
       cancelAnimationFrame(rafRef.current)
       rendererRef.current?.pause()
+      transportRef.current?.pause()
       setPlaying(false)
       onPlaybackState?.({ time: timeRef.current, playing: false })
     }
@@ -225,6 +284,7 @@ export function PreviewStage({
       const { blob, extension } = await exportComposition({
         manifest,
         sources,
+        audioFile,
         signal: controller.signal,
         onProgress: (progress) => {
           const elapsed = (performance.now() - startedAt) / 1000
@@ -264,6 +324,13 @@ export function PreviewStage({
     : exportState.status === 'done'
       ? 'Download again'
       : `Export ${capability.mp4 ? 'MP4' : 'WebM'}`
+  const codecLabel = manifest.audio
+    ? capability.mp4
+      ? 'H.264 + AAC'
+      : 'WEBM + OPUS'
+    : capability.mp4
+      ? 'H.264'
+      : 'WEBM'
 
   return (
     <div className={cx('mx-auto w-full', format.wrapperClass, 'lg:max-w-none')}>
@@ -313,7 +380,7 @@ export function PreviewStage({
                 ENCODING {capability.mp4 ? 'MP4' : 'WEBM'}
               </span>
               <span className="mono-meta text-steel/60">
-                {capability.mp4 ? 'H.264' : 'WEBM'} / {format.ratioLabel}
+                {codecLabel} / {format.ratioLabel}
               </span>
             </div>
 
@@ -413,7 +480,8 @@ export function PreviewStage({
         <div className="mt-3 flex flex-wrap items-center justify-between gap-x-4 gap-y-1">
           <span className="mono-meta whitespace-nowrap text-steel/40">
             {capability.mp4 ? 'H.264' : 'WEBM'} · {manifest.width}×{manifest.height} ·{' '}
-            {manifest.fps} FPS · SILENT
+            {manifest.fps} FPS ·{' '}
+            {manifest.audio ? (capability.mp4 ? 'AAC 48K' : 'OPUS 48K') : 'SILENT'}
           </span>
           <span className="mono-meta hidden whitespace-nowrap text-steel/40 sm:block">
             LOCAL RENDER
@@ -422,6 +490,7 @@ export function PreviewStage({
 
         <div className="mt-2 min-h-[16px]">
           {error && <p className="mono-meta text-danger">{error}</p>}
+          {audioErrorMessage && <p className="mono-meta text-danger">{audioErrorMessage}</p>}
           {!capability.supported && (
             <p className="mono-meta text-danger">
               THIS BROWSER CANNOT ENCODE VIDEO. USE CHROME, EDGE, OR THE LATEST SAFARI.

@@ -7,6 +7,11 @@ export const LIMITS = {
   subtitleMax: 64,
 }
 
+export const AUDIO_LIMITS = {
+  maxBytes: 50 * 1024 * 1024,
+  maxDuration: 10 * 60,
+}
+
 export const COMPOSITION = {
   fps: 30,
   intensity: 0.8,

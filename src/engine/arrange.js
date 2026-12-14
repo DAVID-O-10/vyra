@@ -1,4 +1,5 @@
 import { COMPOSITION } from '../lib/constants'
+import { describeAudio } from '../lib/audio'
 import { resolveFormat } from '../lib/formats'
 import { clamp } from '../lib/format'
 import { hashString, mulberry32 } from './random'
@@ -42,6 +43,7 @@ export function buildComposition({
   nonce = 0,
   typeStyle = DEFAULT_TYPE_STYLE,
   look = 'natural',
+  audio = null,
 }) {
   if (!clips.length) throw new Error('Add at least one clip to compose.')
 
@@ -171,6 +173,9 @@ export function buildComposition({
     stage: 'frames-on-black',
     typeStyle,
     look,
+    // Music is optional and independent of the arrangement: the same seed and
+    // paths are used whether a bed is attached or not.
+    audio: describeAudio(audio),
     duration,
     fps: COMPOSITION.fps,
     width: format.width,

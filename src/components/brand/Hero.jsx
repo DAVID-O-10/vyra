@@ -7,7 +7,7 @@ const STEPS = [
   {
     number: '01',
     title: 'Footage',
-    copy: 'Drop up to eight clips. Every one is analysed locally, on your machine.',
+    copy: 'Drop up to sixteen clips. Every one is analysed locally, on your machine.',
   },
   {
     number: '02',

@@ -2,6 +2,7 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { expect, test } from '@playwright/test'
 import { buildComposition } from '../src/engine/arrange.js'
+import { audioGainAt, bedOffset, normalizeAudioSettings } from '../src/lib/audio.js'
 
 const CLIP = path.resolve('tests/fixtures/sample.mp4')
 const HEADLINE = 'EVERY FRAME A MEMORY'
@@ -51,7 +52,7 @@ async function fillBrief(page, { headline = HEADLINE, subtitle = SUBTITLE } = {}
 
 async function upload(page, count = 1) {
   await page.setInputFiles(
-    'input[type=file]',
+    'input[aria-label="Choose video clips"]',
     count === 1 ? CLIP : Array.from({ length: count }, () => CLIP),
   )
   await expect(page.getByText(`${String(count).padStart(2, '0')}/16`)).toBeVisible()
@@ -68,6 +69,63 @@ async function compose(page, { clipCount = 1, headline = HEADLINE, subtitle = SU
   await fillBrief(page, { headline, subtitle })
   await create(page)
 }
+
+// A real, tiny WAV so the browser's decoder has something to chew on: mono
+// 16-bit PCM, a quiet sine tone, long enough to loop under a short take.
+function makeWavBuffer(seconds = 6, sampleRate = 44_100, frequency = 220) {
+  const frames = Math.floor(seconds * sampleRate)
+  const dataSize = frames * 2
+  const buffer = Buffer.alloc(44 + dataSize)
+  buffer.write('RIFF', 0)
+  buffer.writeUInt32LE(36 + dataSize, 4)
+  buffer.write('WAVE', 8)
+  buffer.write('fmt ', 12)
+  buffer.writeUInt32LE(16, 16)
+  buffer.writeUInt16LE(1, 20)
+  buffer.writeUInt16LE(1, 22)
+  buffer.writeUInt32LE(sampleRate, 24)
+  buffer.writeUInt32LE(sampleRate * 2, 28)
+  buffer.writeUInt16LE(2, 32)
+  buffer.writeUInt16LE(16, 34)
+  buffer.write('data', 36)
+  buffer.writeUInt32LE(dataSize, 40)
+  for (let frame = 0; frame < frames; frame += 1) {
+    const sample = Math.sin((2 * Math.PI * frequency * frame) / sampleRate)
+    buffer.writeInt16LE(Math.round(sample * 0.55 * 32767), 44 + frame * 2)
+  }
+  return buffer
+}
+
+const BED = makeWavBuffer()
+const BED_NAME = 'night-drive.wav'
+
+async function addMusic(page) {
+  await page.locator('input[aria-label="Add a music track"]').setInputFiles({
+    name: BED_NAME,
+    mimeType: 'audio/wav',
+    buffer: BED,
+  })
+  await expect(page.getByText(BED_NAME)).toBeVisible({ timeout: 45_000 })
+}
+
+const pictureOf = (page) =>
+  page.evaluate(() =>
+    window.__vyraRenderer.manifest.frames.map((segment) => ({
+      id: segment.id,
+      lane: segment.lane,
+      assetId: segment.assetId,
+      x: segment.x,
+      y: segment.y,
+      w: segment.w,
+      h: segment.h,
+      enterAt: segment.enterAt,
+      exitAt: segment.exitAt,
+      inPoint: segment.inPoint,
+      playable: segment.playable,
+      motionCurve: segment.motionCurve,
+      motionSpan: segment.motionSpan,
+    })),
+  )
 
 const boxesAt = (page, t) =>
   page.evaluate((time) => {
@@ -722,4 +780,166 @@ test('accepts sixteen clips in the studio', async ({ page }) => {
 
   await expect(page.getByText('16/16')).toBeVisible()
   await expect(page.getByRole('button', { name: /^Remove / })).toHaveCount(16)
+})
+
+test('loops a trimmed bed and lands its fades on the take', () => {
+  const bed = { trimStart: 2, loop: true, volume: 0.8, fadeIn: 1, fadeOut: 1 }
+
+  // A 10 s track trimmed to 2 s leaves an 8 s loop that never jumps back to 0.
+  expect(bedOffset(0, bed, 10)).toBeCloseTo(2, 3)
+  expect(bedOffset(3, bed, 10)).toBeCloseTo(5, 3)
+  expect(bedOffset(9, bed, 10)).toBeCloseTo(3, 3)
+
+  // Without looping the bed simply runs out at the end of the track.
+  expect(bedOffset(0, { ...bed, loop: false }, 10)).toBeCloseTo(2, 3)
+  expect(bedOffset(7.5, { ...bed, loop: false }, 10)).toBeCloseTo(9.5, 3)
+  expect(bedOffset(8.5, { ...bed, loop: false }, 10)).toBeNull()
+
+  // Fade up, hold, fade down, and both ends meet the take exactly.
+  expect(audioGainAt(0, bed, 6)).toBeCloseTo(0, 3)
+  expect(audioGainAt(0.5, bed, 6)).toBeCloseTo(0.4, 3)
+  expect(audioGainAt(3, bed, 6)).toBeCloseTo(0.8, 3)
+  expect(audioGainAt(5.5, bed, 6)).toBeCloseTo(0.4, 3)
+  expect(audioGainAt(6, bed, 6)).toBeCloseTo(0, 3)
+
+  // Trim and level are clamped to what the track can actually do.
+  const normalized = normalizeAudioSettings({ trimStart: 99, volume: 4, fadeIn: -2 }, 10, 6)
+  expect(normalized.trimStart).toBeCloseTo(9.95, 2)
+  expect(normalized.volume).toBe(1)
+  expect(normalized.fadeIn).toBe(0)
+})
+
+test('keeps the master silent when no track is attached', async ({ page }) => {
+  test.setTimeout(300_000)
+  await openStudio(page)
+  await compose(page)
+
+  expect(await page.evaluate(() => window.__vyraRenderer.manifest.audio)).toBeNull()
+  await expect(page.getByText('SILENT').first()).toBeVisible()
+
+  const downloadPromise = page.waitForEvent('download', { timeout: 240_000 })
+  await page.getByRole('button', { name: /export mp4/i }).click()
+  const filePath = await (await downloadPromise).path()
+  const buffer = fs.readFileSync(filePath)
+
+  expect(buffer.toString('utf8', 4, 8)).toBe('ftyp')
+  expect(buffer.includes(Buffer.from('soun'))).toBe(false)
+  expect(buffer.includes(Buffer.from('mp4a'))).toBe(false)
+})
+
+test('adds a music bed without moving a single frame', async ({ page }) => {
+  test.setTimeout(180_000)
+  // Watch the real audio graph: the preview must start a buffer source, not
+  // merely store a descriptor.
+  await page.addInitScript(() => {
+    window.__vyraAudioProbe = { starts: 0 }
+    const start = AudioBufferSourceNode.prototype.start
+    AudioBufferSourceNode.prototype.start = function patchedStart(...args) {
+      window.__vyraAudioProbe.starts += 1
+      return start.apply(this, args)
+    }
+  })
+  await openStudio(page)
+  await compose(page, { clipCount: 2 })
+
+  const before = await pictureOf(page)
+  const id = await page.evaluate(() => window.__vyraRenderer.manifest.id)
+
+  await addMusic(page)
+  await expect(page.getByText('AAC 48K')).toBeVisible()
+  await expect
+    .poll(() => page.evaluate(() => window.__vyraAudioProbe.starts), { timeout: 15_000 })
+    .toBeGreaterThan(0)
+
+  const descriptor = await page.evaluate(() => window.__vyraRenderer.manifest.audio)
+  expect(descriptor.name).toBe(BED_NAME)
+  expect(descriptor.loop).toBe(true)
+  expect(descriptor.volume).toBe(1)
+  expect(descriptor.fadeIn).toBeCloseTo(0.4, 3)
+  expect(descriptor.fadeOut).toBeCloseTo(0.6, 3)
+  expect(descriptor.trimStart).toBe(0)
+  // Only the descriptor reaches the manifest: no blob, no decoded buffer.
+  expect(Object.keys(descriptor).sort()).toEqual([
+    'duration',
+    'fadeIn',
+    'fadeOut',
+    'id',
+    'loop',
+    'name',
+    'trimStart',
+    'volume',
+  ])
+
+  // Same seed, same lanes, same motion curves: the bed is an overlay.
+  expect(await page.evaluate(() => window.__vyraRenderer.manifest.id)).toBe(id)
+  expect(await pictureOf(page)).toEqual(before)
+
+  // Muting is a preview courtesy; it cannot touch the master.
+  await page.getByRole('button', { name: 'Mute preview music' }).click()
+  await expect(page.getByText('MUTED IN PREVIEW')).toBeVisible()
+  expect(await page.evaluate(() => window.__vyraRenderer.manifest.audio.volume)).toBe(1)
+  expect(await pictureOf(page)).toEqual(before)
+})
+
+test('mixes the bed into the exported MP4', async ({ page }) => {
+  test.setTimeout(300_000)
+  await openStudio(page)
+  await compose(page)
+  await addMusic(page)
+
+  const take = await page.evaluate(() => window.__vyraRenderer.manifest.duration)
+
+  const downloadPromise = page.waitForEvent('download', { timeout: 240_000 })
+  await page.getByRole('button', { name: /export mp4/i }).click()
+  const filePath = await (await downloadPromise).path()
+  const buffer = fs.readFileSync(filePath)
+
+  expect(buffer.toString('utf8', 4, 8)).toBe('ftyp')
+  // A real second track in the file, not a silent placeholder.
+  expect(buffer.includes(Buffer.from('soun'))).toBe(true)
+  expect(buffer.includes(Buffer.from('mp4a'))).toBe(true)
+  // The muxed file still runs to the take's own length.
+  expect(Math.abs(readMvhdDuration(buffer) - take)).toBeLessThan(0.25)
+})
+
+test('restores the music bed with the draft', async ({ page }) => {
+  test.setTimeout(180_000)
+  await openStudio(page)
+  await compose(page)
+  await addMusic(page)
+
+  const stored = (store) =>
+    page.evaluate(
+      (name) =>
+        new Promise((resolve) => {
+          const request = indexedDB.open('vyra-studio')
+          request.onerror = () => resolve(false)
+          request.onsuccess = () => {
+            const db = request.result
+            if (!db.objectStoreNames.contains(name)) return resolve(false)
+            const get = db.transaction(name, 'readonly').objectStore(name).get('current')
+            get.onsuccess = () => resolve(Boolean(get.result))
+            get.onerror = () => resolve(false)
+          }
+        }),
+      store,
+    )
+
+  await expect.poll(() => stored('audio'), { timeout: 15_000 }).toBe(true)
+  await expect.poll(() => stored('session'), { timeout: 15_000 }).toBe(true)
+
+  page.once('dialog', (dialog) => dialog.accept())
+  await page.reload()
+  await page.getByRole('button', { name: /start a composition/i }).first().click()
+
+  await expect(page.getByText('COMPOSITION READY')).toBeVisible({ timeout: 60_000 })
+  await expect(page.getByText(BED_NAME)).toBeVisible({ timeout: 30_000 })
+  await expect(page.getByText('AAC 48K')).toBeVisible()
+  await expect
+    .poll(() => page.evaluate(() => window.__vyraRenderer?.manifest?.audio?.name))
+    .toBe(BED_NAME)
+  // The settings travel with the blob.
+  expect(
+    await page.evaluate(() => window.__vyraRenderer.manifest.audio.loop),
+  ).toBe(true)
 })

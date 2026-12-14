@@ -1,6 +1,6 @@
 # VYRA — Make every frame move.
 
-VYRA turns a handful of clips and two lines of text into one automated, cinematic composition. Upload, write, press **Create my masterpiece**, preview it, export a real MP4. Everything runs in the browser: no uploads, no server, no account.
+VYRA turns a handful of clips and two lines of text into one automated, cinematic composition. Upload, write, press **Create my masterpiece**, preview it, export a real MP4. Everything runs in the browser: no uploads, no server, no account. Music is optional: attach one track and it plays in the preview and lands in the file; leave it out and the master stays silent.
 
 The output is a single landscape stage with up to five portrait plates floating on black. Every card is a poster: a headline band on top, the film spanning the full card width at a true 9:16, and a subtitle band below — so no word is ever set on the picture and the footage is never cropped. The cards stay deliberately compact, so they can travel independently while the whole wall pans slowly like a camera. The wall is wider than the frame: the outer plates run past the trim during the sweep, so the composition reads as a crop of a larger set of screens — but the words always hold their column inside the frame.
 
@@ -27,6 +27,7 @@ npm run preview
 | Picture | A true 9:16 window spanning the full card width |
 | Bleed | The outer plates run up to ~5% of the stage width past the trim |
 | Duration | Set by the footage — every clip plays to its own end |
+| Sound | Silent by default, or one optional music bed mixed into the file |
 | Frame rate | 30 fps |
 
 Each card is cut taller than 9:16 — equal 15% bands top and bottom, with the film filling the remaining 70% edge to edge. That keeps the picture at exactly 9:16 without a crop, while the type sits on the matte: the headline tight above the film, the supporting line tight below. No word is ever set on the footage. At five cards the two outer plates sit just inside the trim, and the shared camera drift carries them past the edge; their type is measured against the worst crop, so the picture can be cut by the frame while every word stays whole and the column steps inward to keep a constant visible margin.
@@ -39,9 +40,10 @@ Cards never touch: each one follows its own path across the black field, and a p
 1. **Footage** — up to 16 clips (MP4 / MOV / WebM), 200 MB each, 0.8–120 s. Each clip is probed locally for duration, dimensions, brightness, detail and motion.
 2. **Words** — one headline (48 characters) and one supporting line (64 characters), repeated in the bands of every card.
 3. **Composition** — clips are scored, then dealt into planned lanes. Every clip plays in full, from its first frame to its last. Path geometry, lane order and motion are deterministic for a given brief, so the preview and the export match. Changing type or filter never changes the arrangement.
-4. **Export** — the same renderer draws each frame at 30 fps into a canvas. Every frame seeks the clips to its exact time first, so the file cannot drift against the timeline. WebCodecs encodes H.264 and `mp4-muxer` wraps it in an MP4. Browsers without WebCodecs use MediaRecorder (MP4 where available, otherwise WebM).
+4. **Sound** (optional) — one music bed: MP3, WAV, M4A, AAC, OGG or FLAC, up to 10 minutes and 50 MB. Set a start point, level, fades and loop-to-fit. The bed never changes a frame of the picture.
+5. **Export** — the same renderer draws each frame at 30 fps into a canvas. Every frame seeks the clips to its exact time first, so the file cannot drift against the timeline. WebCodecs encodes H.264 and `mp4-muxer` wraps it in an MP4; a bed is mixed offline to the exact take length and encoded as AAC into the same file. Browsers without WebCodecs use MediaRecorder (MP4 where available, otherwise WebM), carrying the bed through a real-time audio graph.
 
-Every output is a silent 1920 × 1080 master whose length is set by the footage: it runs until the last clip finishes. The browser's normal download flow puts it in your Downloads folder (or wherever you choose). Nothing leaves the machine.
+Every output is a 1920 × 1080 master whose length is set by the footage: it runs until the last clip finishes. With no track it is silent and contains no audio track at all, exactly as before. The browser's normal download flow puts it in your Downloads folder (or wherever you choose). Nothing leaves the machine.
 
 ## Motion
 
@@ -55,9 +57,24 @@ The stage pans like a camera tracking along a wall of screens: one slow lateral 
 - **Handover** — a card plays its clip from the first frame to the last. When the clip ends, the card exits and the next queued clip enters that same lane after the exit clears, so cards never stack. A lane with nothing queued fades out, and the last clip on the longest lane carries the take to its end.
 - **Outro** — the last clip holds while the shot fades to brand black over its final 0.6 s, so the export ends cleanly and the preview stops on the last frame.
 
+## Sound
+
+Music is opt-in. Add one track in **05 — SOUND** and it plays under the preview and is muxed into the export; the default is **SILENT**. The bed never influences the seed, the lanes or the timing — the same brief with or without music produces the same picture.
+
+| Control | Value |
+| --- | --- |
+| Format | MP3, WAV, M4A, AAC, OGG, FLAC |
+| Length / size | Up to 10 minutes / 50 MB |
+| Start at | Any point inside the track |
+| Level | 0–100% |
+| Fade in / out | 0–5 s — default 0.4 s / 0.6 s |
+| Loop to fit | On: the trimmed remainder repeats under a longer take |
+
+The preview plays through an `AudioContext` that follows the picture clock, and mute is preview-only: it never reaches the master. Export mixes the bed offline to exactly the take's length, so a track longer than the take is cut, and a shorter one loops or falls silent where it ends. Beat sync, BPM-aware entrances and voiceover are the next pass.
+
 ## Reliability
 
-- **Local drafts** — the brief, type voice, look, clip metadata and clip files (up to a 480 MB draft budget) are saved to IndexedDB and restored after a refresh. Clips over the budget ask to be re-added.
+- **Local drafts** — the brief, type voice, look, clip metadata, the music bed and clip files (up to a 480 MB draft budget, with the track reserved inside it) are saved to IndexedDB and restored after a refresh. Files over the budget ask to be re-added.
 - **Unsaved-work guard** — the browser warns before closing a loaded session.
 - **Error boundary** — an unexpected renderer failure shows a recovery screen instead of a blank page.
 - **Export ETA and cancel** — progress, an estimated time remaining, and a cancel control.
@@ -97,7 +114,7 @@ Obsidian `#090B12`, Midnight Slate `#171B2A`, Electric Violet `#8057FF`, Cloud W
 - A single card carries one clip at a time. With fewer than five clips, only that many cards open the stage. Up to sixteen clips can be queued; each lane takes the next clip as soon as its current one finishes.
 - Longer libraries make longer takes: export time and memory grow with the total running time, and the stage shows an estimate while encoding.
 - Cards stay fully on the stage vertically; only the outer plates run past the left and right trim, and their type is set to stay whole inside the frame at every moment.
-- Audio is muted in this milestone. Server-side rendering (Express / FFmpeg / Remotion), accounts and shareable projects are out of scope for this build.
+- Audio is a music bed only in this milestone: one optional track, previewed and muxed into the export. Beat sync, BPM detection and voiceover are not in this build. Server-side rendering (Express / FFmpeg / Remotion), accounts and shareable projects are also out of scope.
 
 ## Test
 
@@ -106,7 +123,7 @@ npm run test:e2e          # Playwright, uses installed Chrome
 npm run test:e2e:headed
 ```
 
-The suite covers the landscape stage and five-card composition, compact plates at 55% of the stage height with a true 9:16 film and a shared pan, long-copy safety, the headline and subtitle tight against the film in all four type voices, free clip-led motion with a dense rotated sweep proving no two cards ever touch, the wall bleeding past both trims while every word stays inside the frame, full-length playback with a take that ends on the last clip, sixteen clips accepted and queued across five lanes, early lanes fading out, natural colour as the default look, live restyling without recomposition, draft restoration after reload, and a real landscape MP4 verified for frame dimensions and duration.
+The suite covers the landscape stage and five-card composition, compact plates at 55% of the stage height with a true 9:16 film and a shared pan, long-copy safety, the headline and subtitle tight against the film in all four type voices, free clip-led motion with a dense rotated sweep proving no two cards ever touch, the wall bleeding past both trims while every word stays inside the frame, full-length playback with a take that ends on the last clip, sixteen clips accepted and queued across five lanes, early lanes fading out, natural colour as the default look, live restyling without recomposition, draft restoration after reload including the music bed, the loop/trim/fade envelope, a silent master that carries no audio track, adding a bed without moving a single frame, and a real landscape MP4 verified for frame dimensions, duration and a muxed AAC track.
 
 ## Structure
 
@@ -114,6 +131,6 @@ The suite covers the landscape stage and five-card composition, compact plates a
 tests/            Playwright regression suite and a sample clip
 src/
   components/     brand, studio UI, layout, shared primitives
-  engine/         Three.js renderer, frame geometry, queue scoring, typography, probing, MP4 export
-  lib/            formats, limits, formatting, draft persistence
+  engine/         Three.js renderer, frame geometry, queue scoring, typography, probing, audio mixdown and transport, MP4 export
+  lib/            formats, limits, formatting, audio model, draft persistence
 ```

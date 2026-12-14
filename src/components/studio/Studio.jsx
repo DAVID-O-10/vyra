@@ -1,15 +1,19 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { ArrowRight, ExternalLink, MonitorPlay, RotateCcw, Square, X } from 'lucide-react'
 import { LIMITS } from '../../lib/constants'
+import { AUDIO_DEFAULTS, describeAudio, validateAudioFile } from '../../lib/audio'
 import { DEFAULT_FORMAT, resolveFormat } from '../../lib/formats'
 import {
   clearDraft,
+  hydrateAudio,
   hydrateClips,
   loadDraft,
+  saveDraftAudio,
   saveDraftClips,
   saveDraftSession,
 } from '../../lib/draft'
 import { buildComposition } from '../../engine/arrange'
+import { analyzeAudioFile } from '../../engine/audio'
 import { formatDuration } from '../../lib/format'
 import { DEFAULT_LOOK, LOOKS, resolveLook } from '../../engine/looks'
 import {
@@ -27,6 +31,7 @@ import { ClipStrip } from './ClipStrip'
 import { LiveFaceStage, LiveModeControls } from './LiveFaceCapture'
 import { PreviewStage } from './PreviewStage'
 import { ProgressPanel } from './ProgressPanel'
+import { SoundPanel } from './SoundPanel'
 import { UploadZone } from './UploadZone'
 import { useLiveFaceCapture } from './useLiveFaceCapture'
 
@@ -133,6 +138,43 @@ function LookPicker({ value, onChange, disabled = false, compact = false }) {
           </button>
         )
       })}
+    </div>
+  )
+}
+
+function SoundSection({
+  label,
+  audio,
+  takeDuration,
+  muted,
+  onAdd,
+  onChange,
+  onRemove,
+  onToggleMute,
+  disabled,
+  reading,
+  error,
+}) {
+  return (
+    <div className="mt-9">
+      <div className="flex items-baseline justify-between border-b border-hairline pb-3">
+        <h2 className="mono-label text-steel">{label}</h2>
+        <span className="mono-meta text-steel/40">OPTIONAL</span>
+      </div>
+      <div className="mt-4">
+        <SoundPanel
+          audio={audio}
+          takeDuration={takeDuration}
+          muted={muted}
+          onAdd={onAdd}
+          onChange={onChange}
+          onRemove={onRemove}
+          onToggleMute={onToggleMute}
+          disabled={disabled}
+          reading={reading}
+          error={error}
+        />
+      </div>
     </div>
   )
 }
@@ -259,6 +301,11 @@ export function Studio() {
   )
   const liveCapture = useLiveFaceCapture()
   const { stopCapture } = liveCapture
+  const [audio, setAudio] = useState(null)
+  const [audioReading, setAudioReading] = useState(false)
+  const [audioMuted, setAudioMuted] = useState(false)
+  const [audioError, setAudioError] = useState('')
+  const audioBytes = audio?.file?.size ?? 0
 
   const clipsRef = useRef(clips)
   const resetTimer = useRef(null)
@@ -553,9 +600,29 @@ export function Studio() {
   // Restore the last local draft once, before any autosave is allowed.
   useEffect(() => {
     let cancelled = false
-    loadDraft().then(({ clips: records, session }) => {
+    loadDraft().then(({ clips: records, session, audio: audioRecord }) => {
       if (cancelled) return
       const { clips: restored, missing } = hydrateClips(records)
+      const restoredTrack = hydrateAudio(audioRecord)
+      const savedSettings = session?.audio ?? session?.manifest?.audio ?? null
+
+      let track = null
+      if (restoredTrack) {
+        track = {
+          ...restoredTrack,
+          ...(savedSettings
+            ? {
+                trimStart: savedSettings.trimStart ?? AUDIO_DEFAULTS.trimStart,
+                loop: savedSettings.loop ?? AUDIO_DEFAULTS.loop,
+                volume: savedSettings.volume ?? AUDIO_DEFAULTS.volume,
+                fadeIn: savedSettings.fadeIn ?? AUDIO_DEFAULTS.fadeIn,
+                fadeOut: savedSettings.fadeOut ?? AUDIO_DEFAULTS.fadeOut,
+              }
+            : {}),
+        }
+        setAudio(track)
+      }
+
       if (restored.length) {
         setClips(restored)
         setDraftNote(
@@ -584,17 +651,23 @@ export function Studio() {
               session.typeStyle ?? session.manifest.typeStyle,
             ),
             look: resolveLook(session.look ?? session.manifest.look),
+            audio: track ? describeAudio(track) : null,
           })
           setStatus('ready')
         }
       }
+      const notes = []
       if (missing.length) {
-        setErrors([
+        notes.push(
           `${missing.length} clip${missing.length === 1 ? '' : 's'} could not be restored (${missing.join(
             ', ',
           )}). Add ${missing.length === 1 ? 'it' : 'them'} again.`,
-        ])
+        )
       }
+      if (savedSettings && !track) {
+        notes.push('The music track could not be restored. Add it again.')
+      }
+      if (notes.length) setErrors(notes)
       setDraftState('ready')
     })
     return () => {
@@ -602,12 +675,19 @@ export function Studio() {
     }
   }, [])
 
-  // Autosave clips (with blobs inside the draft budget) and the session.
+  // Autosave the track and the session alongside the clips. The music blob is
+  // reserved inside the draft budget so clips never push it out.
   useEffect(() => {
     if (draftState !== 'ready') return undefined
-    const timer = setTimeout(() => saveDraftClips(clips), 600)
+    const timer = setTimeout(() => saveDraftAudio(audio), 600)
     return () => clearTimeout(timer)
-  }, [clips, draftState])
+  }, [audio, draftState])
+
+  useEffect(() => {
+    if (draftState !== 'ready') return undefined
+    const timer = setTimeout(() => saveDraftClips(clips, audioBytes), 600)
+    return () => clearTimeout(timer)
+  }, [clips, audioBytes, draftState])
 
   useEffect(() => {
     if (draftState !== 'ready' || status === 'working') return undefined
@@ -619,12 +699,13 @@ export function Studio() {
         look,
         nonce,
         manifest,
+        audio: describeAudio(audio),
         status,
         savedAt: Date.now(),
       })
     }, 600)
     return () => clearTimeout(timer)
-  }, [headline, subtitle, typeStyle, look, nonce, manifest, status, draftState])
+  }, [headline, subtitle, typeStyle, look, nonce, manifest, audio, status, draftState])
 
   // Warn before losing a loaded session.
   useEffect(() => {
@@ -751,6 +832,49 @@ export function Studio() {
     setStatus('idle')
   }
 
+  const handleAudioFile = async (file) => {
+    if (!file || working || audioReading) return
+    const invalid = validateAudioFile(file)
+    if (invalid) {
+      setAudioError(`${file.name} — ${invalid}`)
+      return
+    }
+    setAudioError('')
+    setAudioReading(true)
+    try {
+      const track = await analyzeAudioFile(file)
+      const next = { ...track, ...AUDIO_DEFAULTS }
+      setAudio(next)
+      setAudioMuted(false)
+      setManifest((previous) =>
+        previous ? { ...previous, audio: describeAudio(next) } : previous,
+      )
+    } catch (cause) {
+      setAudioError(
+        cause instanceof Error ? cause.message : 'This track could not be read.',
+      )
+    } finally {
+      setAudioReading(false)
+    }
+  }
+
+  const handleAudioChange = (patch) => {
+    if (!audio || working) return
+    const next = { ...audio, ...patch }
+    setAudio(next)
+    setManifest((previous) =>
+      previous ? { ...previous, audio: describeAudio(next) } : previous,
+    )
+  }
+
+  const handleAudioRemove = () => {
+    if (working) return
+    setAudio(null)
+    setAudioMuted(false)
+    setAudioError('')
+    setManifest((previous) => (previous ? { ...previous, audio: null } : previous))
+  }
+
   const handleCreate = async () => {
     if (!canCreate) return
     setErrors([])
@@ -778,6 +902,7 @@ export function Studio() {
         nonce,
         typeStyle,
         look,
+        audio: describeAudio(audio),
       })
       setStageIndex(2)
       setLog(
@@ -808,6 +933,7 @@ export function Studio() {
         nonce: next,
         typeStyle,
         look,
+        audio: describeAudio(audio),
       }),
     )
   }
@@ -826,6 +952,7 @@ export function Studio() {
           nonce,
           typeStyle: next,
           look,
+          audio: describeAudio(audio),
         }),
       )
     }
@@ -845,6 +972,7 @@ export function Studio() {
           nonce,
           typeStyle,
           look: next,
+          audio: describeAudio(audio),
         }),
       )
     }
@@ -885,6 +1013,9 @@ export function Studio() {
     setLog('')
     setNonce(0)
     setDraftNote('')
+    setAudio(null)
+    setAudioMuted(false)
+    setAudioError('')
   }
 
   return (
@@ -1011,6 +1142,20 @@ export function Studio() {
                     </div>
                   </div>
 
+                  <SoundSection
+                    label="SOUND"
+                    audio={audio}
+                    takeDuration={manifest.duration}
+                    muted={audioMuted}
+                    onAdd={handleAudioFile}
+                    onChange={handleAudioChange}
+                    onRemove={handleAudioRemove}
+                    onToggleMute={() => setAudioMuted((value) => !value)}
+                    disabled={working}
+                    reading={audioReading}
+                    error={audioError}
+                  />
+
                   <div className="mt-9">
                     <div className="flex items-baseline justify-between border-b border-hairline pb-3">
                       <span className="mono-label text-steel">TECHNICAL</span>
@@ -1021,6 +1166,7 @@ export function Studio() {
                         ['FORMAT', `${manifest.formatLabel} / ${manifest.width}×${manifest.height}`],
                         ['TYPE', activeTypeStyle.label],
                         ['LOOK', activeLook.label],
+                        ['SOUND', audio ? `${formatDuration(audio.duration)} BED` : 'SILENT'],
                         ['STAGE', 'FRAMES ON BLACK'],
                         ['MOTION', 'CLIP-LED DRIFT'],
                         ['FRAMES', String(manifest.frameCount).padStart(2, '0')],
@@ -1044,7 +1190,9 @@ export function Studio() {
                       ))}
                     </dl>
                     <p className="mono-meta mt-4 text-steel/35">
-                      SILENT MASTER · RENDERED AND EXPORTED LOCALLY
+                      {audio
+                        ? 'MUSIC MUXED AT EXPORT · RENDERED LOCALLY'
+                        : 'SILENT MASTER · RENDERED AND EXPORTED LOCALLY'}
                     </p>
                   </div>
                 </>
@@ -1126,6 +1274,20 @@ export function Studio() {
                     </p>
                   </div>
 
+                  <SoundSection
+                    label="05 — SOUND"
+                    audio={audio}
+                    takeDuration={manifest?.duration ?? 0}
+                    muted={audioMuted}
+                    onAdd={handleAudioFile}
+                    onChange={handleAudioChange}
+                    onRemove={handleAudioRemove}
+                    onToggleMute={() => setAudioMuted((value) => !value)}
+                    disabled={working}
+                    reading={audioReading}
+                    error={audioError}
+                  />
+
                   {errors.length > 0 && (
                     <div role="alert" className="mt-5 space-y-1.5 border-l border-danger/60 pl-3">
                       {errors.map((message) => (
@@ -1185,6 +1347,8 @@ export function Studio() {
                 key={manifest.id}
                 manifest={manifest}
                 clips={clips}
+                audio={audio}
+                muted={audioMuted}
                 onReshuffle={handleReshuffle}
                 onPrepared={handlePrepared}
                 liveCapture={liveCapture}
